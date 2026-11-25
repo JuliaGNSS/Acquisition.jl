@@ -914,7 +914,7 @@ function _plan_acquire(
 
     # Pre-allocate concrete-typed results buffer to avoid boxing allocations in acquire!
     dummy_result = AcquisitionResults(
-        signal, 0, convert(typeof(1.0Hz), sampling_freq), 0.0Hz, 0.0, nothing, 0.0,
+        signal, 0, convert(typeof(1.0Hz), sampling_freq), 0.0Hz, 0.0, nothing, 0.0dBHz,
         0f0, 0f0, 0, nothing, doppler_bins, num_blocks, block_size, num_secondary_rotations,
         nothing)
     acq_results_buf = Vector{typeof(dummy_result)}(undef, length(prns))

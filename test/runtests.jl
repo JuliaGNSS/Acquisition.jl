@@ -1,5 +1,5 @@
 using Test, FFTL, Acquisition, GNSSSignals, Random, Aqua, Unitful, RecipesBase
-import Unitful: Hz
+import Unitful: Hz, dBHz
 using Acquisition: generate_test_signal
 
 # Each new plan shape would otherwise compile its plan-dependent kernels in
