@@ -19,7 +19,7 @@ GNSSSignals.get_chip_rate(::Type{_LongL5I})         = GNSSSignals.get_chip_rate(
 GNSSSignals.get_center_frequency(::_LongL5I)        = GNSSSignals.get_center_frequency(GPSL5I())
 GNSSSignals.get_bit_rate(::Type{_LongL5I})  = 0.0Hz
 GNSSSignals.get_secondary_code(::_LongL5I)          = GNSSSignals.NoSecondaryCode()
-GNSSSignals.get_secondary_code_length(::_LongL5I)   = 1
+GNSSSignals.get_secondary_code_length(::Type{_LongL5I}) = 1
 GNSSSignals.get_code_type(::_LongL5I)               = Int
 function GNSSSignals.gen_code!(buffer::AbstractVector{Int8}, ::_LongL5I, prn::Integer,
                                sampling_frequency::_Frequency, code_frequency::_Frequency,
