@@ -36,9 +36,9 @@
         result = Acquisition.sign_patterns(sec, 1, 1, L, N, true)
         @test eltype(result) == Float32
         @test size(result) == (N, L)
-        # Rotation r: column r+1 has sign at row k+1 = secondary_value(sec, prn, (k + r) mod L)
+        # Rotation r: column r+1 has sign at row k+1 = get_secondary_code_chip(sec, prn, (k + r) mod L)
         for r in 0:L-1
-            expected_col = Float32[GNSSSignals.secondary_value(sec, 1, mod(k + r, L)) for k in 0:N-1]
+            expected_col = Float32[get_secondary_code_chip(sec, 1, mod(k + r, L)) for k in 0:N-1]
             @test result[:, r + 1] == expected_col
         end
         # Pin a specific rotation: r=0 column should equal NH10 itself.
