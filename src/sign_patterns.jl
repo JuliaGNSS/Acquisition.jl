@@ -16,7 +16,7 @@ data-bit axis serves the per-column reference [`_sign_search_step_with_rotations
 Two independent search axes:
 - Data-bit polarities: `2^(num_data_bits − 1)` patterns with `d[0] = +1` fixed.
 - Secondary-code rotations: `num_secondary_rotations` cyclic start phases, where rotation
-  `r ∈ 0..L−1` produces signs `secondary_value(sec, prn, (k + r) mod L)` for `k = 0..N−1`.
+  `r ∈ 0..L−1` produces signs `get_secondary_code_chip(sec, prn, (k + r) mod L)` for `k = 0..N−1`.
 
 When `use_secondary_code = false` or `num_secondary_rotations == 1`, the secondary axis
 collapses to a single all-`+1` pattern and the result is exactly the data-bit polarity set.
@@ -44,7 +44,7 @@ function sign_patterns(secondary_code, prn::Int, num_data_bits::Int,
                 data_sign = bit_idx == 0 ? 1.0f0 :
                     (((d >> (bit_idx - 1)) & 1) == 0 ? 1.0f0 : -1.0f0)
                 sec_sign = sec_active ?
-                    Float32(GNSSSignals.secondary_value(secondary_code, prn, mod(k + r, L))) : 1.0f0
+                    Float32(get_secondary_code_chip(secondary_code, prn, mod(k + r, L))) : 1.0f0
                 @inbounds patterns[k + 1, col] = data_sign * sec_sign
             end
         end

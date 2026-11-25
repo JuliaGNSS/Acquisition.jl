@@ -10,17 +10,17 @@
 # `gen_code!` to the wrapped GPSL5I instance is sufficient.
 const _Frequency = Union{Unitful.Quantity{T, Unitful.𝐓^-1, U},
                          Unitful.Level{L, S, Unitful.Quantity{T, Unitful.𝐓^-1, U}} where {L, S}} where {T, U}
-struct _LongL5I <: GNSSSignals.AbstractGNSSSignal{Matrix{Int16}}
-    inner::GPSL5I{Matrix{Int16}}
+struct _LongL5I <: GNSSSignals.AbstractGNSSSignal{Matrix{Int8}}
+    inner::GPSL5I{Matrix{Int8}}
 end
 _LongL5I() = _LongL5I(GPSL5I())
-GNSSSignals.get_code_length(::_LongL5I)             = 102_300
-GNSSSignals.get_code_frequency(::_LongL5I)          = GNSSSignals.get_code_frequency(GPSL5I())
+GNSSSignals.get_code_length(::Type{_LongL5I})       = 102_300
+GNSSSignals.get_chip_rate(::Type{_LongL5I})         = GNSSSignals.get_chip_rate(GPSL5I())
 GNSSSignals.get_center_frequency(::_LongL5I)        = GNSSSignals.get_center_frequency(GPSL5I())
-GNSSSignals.get_data_frequency(::_LongL5I)          = 0.0Hz
+GNSSSignals.get_bit_rate(::Type{_LongL5I})  = 0.0Hz
 GNSSSignals.get_secondary_code(::_LongL5I)          = GNSSSignals.NoSecondaryCode()
 GNSSSignals.get_secondary_code_length(::_LongL5I)   = 1
-GNSSSignals.get_code_type(::_LongL5I)               = Int16
+GNSSSignals.get_code_type(::_LongL5I)               = Int
 function GNSSSignals.gen_code!(buffer::AbstractVector{Int8}, ::_LongL5I, prn::Integer,
                                sampling_frequency::_Frequency, code_frequency::_Frequency,
                                start_phase, start_index::Integer)
@@ -37,8 +37,8 @@ end
         system        = GPSL5I()
         sampling_freq = 10.24e6Hz
         prn           = 1
-        fc            = get_code_frequency(system)
-        samples_per_code = ceil(Int, get_code_length(system) / fc * sampling_freq)
+        fc            = get_chip_rate(system)
+        samples_per_code = ceil(Int, get_code_period(system) * sampling_freq)
         N = 10
         L = 10
         sec = get_secondary_code(system)
@@ -50,7 +50,7 @@ end
         # Run an opt-out reference once so we have a baseline peak to compare against.
         ref_signal = ComplexF32[]
         for k in 0:N-1
-            append!(ref_signal, Float32(GNSSSignals.secondary_value(sec, prn, k)) .* primary)
+            append!(ref_signal, Float32(get_secondary_code_chip(sec, prn, k)) .* primary)
         end
         plan_off = plan_acquire(system, sampling_freq, [prn];
             min_doppler_coverage = 1_000Hz, num_coherently_integrated_code_periods = N,
@@ -61,7 +61,7 @@ end
         @testset "rotation r = $r" for r in 0:L-1
             signal = ComplexF32[]
             for k in 0:N-1
-                nh10_chip = Float32(GNSSSignals.secondary_value(sec, prn, mod(k + r, L)))
+                nh10_chip = Float32(get_secondary_code_chip(sec, prn, mod(k + r, L)))
                 append!(signal, nh10_chip .* primary)
             end
             results_on = acquire!(plan, signal, [prn]; store_power_bins = true)
@@ -98,15 +98,15 @@ end
         system        = GPSL5I()
         sampling_freq = 10.24e6Hz
         prn           = 1
-        fc            = get_code_frequency(system)
-        samples_per_code = ceil(Int, get_code_length(system) / fc * sampling_freq)
+        fc            = get_chip_rate(system)
+        samples_per_code = ceil(Int, get_code_period(system) * sampling_freq)
         N = 10
         sec = get_secondary_code(system)
 
         primary = ComplexF32.(gen_code(samples_per_code, system, prn, sampling_freq, fc, 0.0))
         signal = ComplexF32[]
         for k in 0:N-1
-            nh10_chip = Float32(GNSSSignals.secondary_value(sec, prn, k))
+            nh10_chip = Float32(get_secondary_code_chip(sec, prn, k))
             append!(signal, nh10_chip .* primary)
         end
 
@@ -144,15 +144,15 @@ end
         system        = GPSL5I()
         sampling_freq = 10.24e6Hz
         prn           = 1
-        fc            = get_code_frequency(system)
-        samples_per_code = ceil(Int, get_code_length(system) / fc * sampling_freq)
+        fc            = get_chip_rate(system)
+        samples_per_code = ceil(Int, get_code_period(system) * sampling_freq)
         N = 10
         sec = get_secondary_code(system)
 
         primary = ComplexF32.(gen_code(samples_per_code, system, prn, sampling_freq, fc, 0.0))
         signal = ComplexF32[]
         for k in 0:N-1
-            nh10_chip = Float32(GNSSSignals.secondary_value(sec, prn, k))
+            nh10_chip = Float32(get_secondary_code_chip(sec, prn, k))
             append!(signal, nh10_chip .* primary)
         end
 
@@ -228,14 +228,14 @@ end
         true_cp       = 1234.5
         N = 20; L = 10
 
-        fc  = get_code_frequency(system)
-        spc = ceil(Int, get_code_length(system) / fc * sampling_freq)
+        fc  = get_chip_rate(system)
+        spc = ceil(Int, get_code_period(system) * sampling_freq)
         sec = get_secondary_code(system)
         primary = ComplexF32.(gen_code(spc, system, prn, sampling_freq, fc, true_cp))
 
         signal = ComplexF32[]
         for k in 0:N-1
-            nh10      = Float32(GNSSSignals.secondary_value(sec, prn, mod(k, L)))
+            nh10      = Float32(get_secondary_code_chip(sec, prn, mod(k, L)))
             data_sign = k < L ? 1.0f0 : -1.0f0   # bit flip between the two symbols
             append!(signal, (nh10 * data_sign) .* primary)
         end
@@ -268,8 +268,8 @@ end
         sampling_freq = 12e6Hz
         prn           = 1
         N = 10; L = 10
-        fc  = get_code_frequency(system)
-        spc = ceil(Int, get_code_length(system) / fc * sampling_freq)
+        fc  = get_chip_rate(system)
+        spc = ceil(Int, get_code_period(system) * sampling_freq)
         sec = get_secondary_code(system)
         plan = plan_acquire(system, sampling_freq, [prn];
             num_coherently_integrated_code_periods = N, num_noncoherent_accumulations = 1)
@@ -280,7 +280,7 @@ end
             primary = ComplexF32.(gen_code(spc, system, prn, sampling_freq, fc, cp))
             signal = ComplexF32[]
             for k in 0:N-1
-                append!(signal, Float32(GNSSSignals.secondary_value(sec, prn, mod(k + r0, L))) .* primary)
+                append!(signal, Float32(get_secondary_code_chip(sec, prn, mod(k + r0, L))) .* primary)
             end
             if dop != 0.0
                 ω = 2π * dop / ustrip(Hz, sampling_freq)
@@ -424,7 +424,7 @@ end
 
         # Build a noiseless NH10·primary signal at amplitude 1.0 at the test Doppler.
         sec = get_secondary_code(system)
-        fc  = get_code_frequency(system)
+        fc  = get_chip_rate(system)
         code_full = ComplexF32.(gen_code(N_total, system, prn, sampling_freq,
                                          fc, true_cp))
         # The L5I sample-level code generation already bakes NH10 across primary
