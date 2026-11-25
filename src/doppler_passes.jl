@@ -64,7 +64,7 @@ _min_num_blocks(min_doppler_coverage_hz, bin_width_hz, num_coherently_integrated
     _search_cost(samples_per_code, num_blocks, num_coherently_integrated_code_periods, num_passes, num_prns) -> Float64
 
 Relative per-PRN cost of one coherent FM-DBZP search over `num_prns` PRNs,
-used to choose between Doppler layouts and to rank sampling frequencies.
+used to choose between Doppler layouts.
 
 Per pass, the pipeline runs `N_coh·B²` inner IFFTs of the padded length
 `F = _inner_fft_size(2·samples_per_code/B)` and `B` Doppler FFTs of length
@@ -299,4 +299,18 @@ end
     left = row > 1 ? row - 1 : (wraps ? n : 0)
     right = row < n ? row + 1 : (wraps ? 1 : 0)
     return left, right
+end
+
+function _largest_prime_factor(n::Integer)
+    n <= 1 && return 1
+    largest = 1
+    p = 2
+    while p * p <= n
+        while n % p == 0
+            largest = p
+            n ÷= p
+        end
+        p += 1
+    end
+    n > 1 ? Int(n) : largest
 end
