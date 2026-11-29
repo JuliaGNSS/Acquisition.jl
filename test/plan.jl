@@ -43,6 +43,17 @@ end
     @test step(plan.doppler_freqs) ≈ 25Hz    # 32000/1280
 end
 
+@testset "plan_acquire counts a bit's code periods when a code period is not a whole number of samples" begin
+    # 2.0001 MHz gives 2000.1 samples per GPS L1 C/A code period; counting the bit
+    # period from rounded sample counts came out at 19 code periods instead of 20.
+    system = GPSL1CA()
+    for (num_coherently_integrated_code_periods, num_data_bits) in ((20, 1), (40, 2))
+        plan = plan_acquire(system, 2.0001e6Hz, [1]; num_coherently_integrated_code_periods,
+            fft_flag = FFTL.ESTIMATE)
+        @test plan.num_data_bits == num_data_bits
+    end
+end
+
 @testset "plan_acquire stores secondary-code search configuration" begin
     # L1 C/A has no secondary code (L = 1) → rotation axis is a no-op.
     plan_l1 = plan_acquire(GPSL1CA(), 2.048e6Hz, [1];
