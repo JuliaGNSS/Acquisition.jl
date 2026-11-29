@@ -123,7 +123,7 @@ on the [`AcquisitionPlan`](@ref):
 - [`OppositeRowNoiseEstimator`](@ref) **(default)** — averages a single
   Doppler row, the one exactly half the search grid away from the peak.
   The estimate is conditioned on Doppler instead of pooled across it, so a
-  hot Doppler row no longer biases the threshold for peaks elsewhere. The
+  hot Doppler row does not bias the threshold for peaks elsewhere. The
   opposite row is also a safe choice signal-wise: it is far enough from any
   real signal's mainlobe that sidelobes cannot contaminate the estimate.
   This mirrors the behaviour of GNSS-SDR's
@@ -626,10 +626,10 @@ rises by ~26 %. The gap widens with longer coherent integration, because
 so every extra divisor unit costs `num_coherently_integrated_code_periods` extra
 column-FFT bins.
 
-The inner FFT size no longer factors into this choice. It is zero-padded to a
+The inner FFT size does not factor into this choice. It is zero-padded to a
 fast length regardless of `block_size` (see
 [Sampling Frequency and FFT Performance](#Sampling-Frequency-and-FFT-Performance)),
-so a `block_size` with a large prime factor no longer penalises a smaller
+so a `block_size` with a large prime factor does not penalise a smaller
 divisor — the smallest valid divisor is unconditionally the right default. The
 only prime-factorization concern left is the column FFT length `num_doppler_bins`.
 
@@ -653,10 +653,10 @@ There are two FFT stages, and they behave very differently:
   `2046 → 2048`), so neither a `block_size` with a large prime factor nor one
   with a long radix-5 chain selects a slow kernel. The padded transform returns
   the same correlation values: any length `≥ 2 × block_size` preserves the kept
-  correlation lags, and the inverse FFT is normalised by the actual length. This used to be the biggest trap — e.g.
-  16.368 MHz (= 16 × 1.023 MHz) gives `block_size 1023 → 2046 = 2·3·11·31`, whose
-  radix-31 FFT was ~5× slower than the neighbouring 16.384 MHz rate; padding to
-  `2048 = 2¹¹` closes that gap. You no longer need to avoid a rate on the inner
+  correlation lags, and the inverse FFT is normalised by the actual length. For
+  example, 16.368 MHz (= 16 × 1.023 MHz) gives `block_size 1023 → 2046 = 2·3·11·31`,
+  whose radix-31 FFT would run ~5× slower than at the neighbouring 16.384 MHz;
+  padded to `2048 = 2¹¹`, it runs as fast. No rate needs to be avoided on the inner
   FFT's account.
 
 - **Column FFT** (size `num_doppler_bins = num_coherently_integrated_code_periods ×
@@ -719,9 +719,10 @@ Measured on GPS L1 C/A, 32 PRNs, `min_doppler_coverage = 7000Hz`, one thread
 | **1.542 MHz** | **257 blocks** | **111.4 ms** | **3 × 6 blocks** | **1.83 ms** |
 | **3.069 MHz** | **31 blocks** | **12.6 ms** | **2 × 11 blocks** | **4.53 ms** |
 
-So a 0.1 % change in `fs` (1.500 → 1.542 MHz) no longer costs ~50×. The same
-applies at longer coherent integration: 1.542 MHz with
-`num_coherently_integrated_code_periods = 10` goes from 1.29 s to 18 ms.
+So with Doppler passes, a 3 % change in `fs` (1.500 → 1.542 MHz) does not cost ~50×.
+The same applies at longer coherent integration: 1.542 MHz with
+`num_coherently_integrated_code_periods = 10` takes 18 ms with passes instead of 1.29 s
+on a single grid.
 For these low-drift L1 searches, rates with suitable divisors keep their single grid.
 
 For signals whose code Doppler would drift by more than 0.1 chip across the
