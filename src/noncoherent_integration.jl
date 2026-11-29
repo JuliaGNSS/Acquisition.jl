@@ -1,33 +1,23 @@
-# src/noncoherent_integration.jl
-#
-# The FM-DBZP reduction stage. Production runs TILED: the per-PRN driver
-# (`_accumulate_prn_step_tiled!` at N_nc > 1, `_acquire_prn_streamed!` at
-# N_nc == 1) builds one (num_doppler_bins, block_size) column-block tile of the
-# coherent integration surface at a time and reduces it immediately, so no
-# buffer proportional to `samples_per_code` lives in the per-thread scratch.
-# The kernels here therefore come in two granularities:
+# The FM-DBZP reduction stage. Production is tiled: the per-PRN driver
+# (`_accumulate_prn_step_tiled!` at N_nc > 1, `_acquire_prn_streamed!` at N_nc == 1)
+# builds and reduces one (num_doppler_bins, block_size) column-block tile of the
+# coherent integration surface at a time, so no per-thread buffer scales with
+# `samples_per_code`. Kernels come in two granularities:
 #
 #   - tile consumers (`_accumulate_power_tile_t!` for the simple path,
-#     `_sign_search_tile_power!` for every sign search: secondary-code rotations,
-#     bit polarities, bit-edge alignments) — the production hot path;
-#   - full-matrix references (`_sign_search_reference_step!`,
+#     `_sign_search_tile_power!` for every sign search) — the production hot path;
+#   - full-matrix, column-by-column references (`_sign_search_reference_step!`,
 #     `_sign_search_step_with_rotations!`, `_accumulate_noncoherent_integration_step!`)
-#     that work column by column. They exist for the test suite's
-#     kernel-parity checks, allocate their buffers per call, and are NOT called
-#     from the production pipeline.
-#     `_rotation_column!` (behind `_sign_search_step_with_rotations!`, fed by
-#     `combined_phase_patterns` / `tile_phase_patterns`) is the original
-#     per-column rotation kernel — sub-block FFTs combined with phase-ramped
-#     patterns, an independent algorithm.
+#     for the tests' kernel-parity checks only; they allocate per call.
+#     `_rotation_column!` (sub-block FFTs combined with phase-ramped patterns) is an
+#     independent algorithm for the rotation search.
 
 """
     _accumulate_noncoherent_integration_pilot!(noncoherent_integration_matrix, coherent_integration_matrix, col_buf, col_fft_plan, samples_per_code)
 
-Column-wise FFT path for pilot channels and sub-bit integration (num_bits = 1,
-no bit combination search). Applies fftshift so row indices map to sorted
-`doppler_bins`, accumulates `|FFT|²` into `noncoherent_integration_matrix` (shape `(num_doppler_bins, samples_per_code)`).
-
-Reference implementation used by tests; production uses the fused kernels below.
+Test reference of the pilot path (`num_bits = 1`, no sign search): accumulates the
+column FFTs' `|·|²` into `noncoherent_integration_matrix`
+(`(num_doppler_bins, samples_per_code)`) in raw FFT-bin row order.
 """
 function _accumulate_noncoherent_integration_pilot!(
     noncoherent_integration_matrix::Matrix{Float32},
@@ -52,25 +42,15 @@ end
                       num_blocks, block_size, row_offset, sub_block_ffts,
                       tiled_phase_patterns_re, tiled_phase_patterns_im, use_max)
 
-Reference (test-only) secondary-code rotation search for ONE code-phase column;
-production uses the equivalent tile kernel [`_sign_search_tile_power!`](@ref).
-Computes one sub-block
-FFT per coherent period from column `src_col` of `cim`, combines them with the
-pre-tiled complex phasors, and writes `|result|²` of each pattern into its
-rotation's column of `stage` (shape `(num_doppler_bins, ≥ num_rotations)`), in
-sorted-Doppler row order (fftshift folded).
+Test-only, per-column core of [`_sign_search_step_with_rotations!`](@ref) (see there for
+the algorithm); production uses [`_sign_search_tile_power!`](@ref). Combines one
+sub-block FFT per coherent period of column `src_col` of `cim` with the pre-tiled
+phasors and writes each pattern's `|·|²` into its rotation's column of `stage`
+(`(num_doppler_bins, ≥ num_rotations)`), in sorted-Doppler row order.
 
-`cp_col` is the 1-based code-phase column in `[1, samples_per_code]` that
-`src_col` corresponds to — the per-column block alignment (see
-[`_sign_search_step_with_rotations!`](@ref)) depends on the code-phase, not on
-the position within the tile. With `use_max = false` (single alignment, single
-bit combo — the dominant case) each cell is a plain SIMD store; otherwise
-patterns max-reduce into the stage, which also folds bit-edge alignments across
-repeated calls. The caller zeroes `stage` once per column.
-
-This is the per-column core of [`_sign_search_step_with_rotations!`](@ref); see
-that docstring for the algorithm, the inter-sub-block phase ramp, and the
-per-column block alignment.
+`cp_col` is the 1-based code-phase column (`1:samples_per_code`) of `src_col`, which
+sets the block alignment. With `use_max = false` each cell is a plain SIMD store;
+otherwise patterns max-reduce into `stage`, which the caller zeroes once per column.
 """
 function _rotation_column!(
     stage::AbstractMatrix{Float32},          # (num_doppler_bins, ≥ num_rotation_blocks)
@@ -95,18 +75,13 @@ function _rotation_column!(
     num_sign_patterns = size(tiled_phase_patterns_re, 3)
     half_block = block_size >> 1
 
-    # Snap the sub-block partition to the primary-code wrap for this column.
-    # `wrap_sample` is the FM-DBZP delay associated with `cp_col`; rounding
-    # to the nearest multiple of block_size aligns sub-block 0 (and hence
-    # every sub-block, by uniform shift) to within ±half_block of an NH10
-    # chip boundary. Cheap (four integer ops per column) and recovers ~6 dB
-    # of coherent gain at the worst code phase.
+    # Per-column block alignment (see `_sign_search_step_with_rotations!`): four
+    # integer ops that recover ~6 dB at the worst code phase.
     pc = cp_col - 1
     wrap_sample = ((num_blocks - div(pc, block_size)) % num_blocks) * block_size + (pc % block_size)
     col_row_offset = div(wrap_sample + half_block, block_size) % num_blocks
     eff_row_offset = (row_offset + col_row_offset) % num_doppler_bins
 
-    # One sub-block FFT per coherent period (sub-block size = num_blocks).
     for k in 0:num_coh_periods-1
         fill!(col_buf, zero(ComplexF32))
         for sub_row in 0:num_blocks-1
@@ -114,19 +89,13 @@ function _rotation_column!(
             col_buf[sub_row + 1] = cim[src_row, src_col]
         end
         mul!(col_buf, col_fft_plan, col_buf)
-        sub_block_ffts[:, k + 1] .= col_buf   # raw FFT order; fftshift folds into the stage write below
+        sub_block_ffts[:, k + 1] .= col_buf   # raw FFT order
     end
 
-    # Combine sub-block FFTs with the precomputed (ω, p, q)-tiled phasors,
-    # then WRITE each pattern to its ROTATION's stage column in sorted-Doppler
-    # row order. Loop ordering: outer pattern q, middle sub-block p, inner ω.
-    # The complex MAC is unfused into four real `muladd`s so the compiler packs
-    # the inner loop into Float32 SIMD lanes — measured ~3× faster than the
-    # equivalent ComplexF32-storage form.
-    #
-    # fftshift is folded into the row-write here: raw bin ω∈[1, half] maps
-    # to sorted-Doppler row ω+half, and ω∈[half+1, N] maps to ω-half. Two
-    # contiguous SIMD-friendly half-loops.
+    # The complex MAC is split into four real `muladd`s so the inner loop packs into
+    # Float32 SIMD lanes (~3× faster than ComplexF32 storage). fftshift folds into
+    # the write as two contiguous half-loops: raw bin ω ≤ half goes to row ω+half,
+    # the rest to ω-half.
     half = num_doppler_bins ÷ 2
     for q in 1:num_sign_patterns
         fill!(combine_buf_re, 0f0)
@@ -140,19 +109,10 @@ function _rotation_column!(
                 combine_buf_im[ω] = muladd(ar, bi, muladd( ai, br, combine_buf_im[ω]))
             end
         end
-        # Patterns are laid out rotation-major, bit-minor (see
-        # `sign_patterns`): pattern q decodes to rotation
-        # `(q-1) ÷ num_bit_combos` and bit combo `(q-1) % num_bit_combos`.
-        # ROTATIONS are distinct secondary-code phases, so each gets its own
-        # stage column (no collapse; preserves the matched-filter CFAR layout).
-        # BIT polarity is a nuisance hypothesis, so the `num_bit_combos`
-        # patterns sharing a rotation are collapsed by a cell-wise MAX.
-        #
-        # `use_max == false` (single alignment, no multi-bit search) is the
-        # dominant case: each pattern is its own rotation and only one alignment
-        # writes, so cells never collide and a plain SIMD store applies. The
-        # read-compare-store max can't vectorise like the pure store, so gating
-        # it keeps the common path at full speed.
+        # Patterns are rotation-major, bit-minor (see `sign_patterns`). Each rotation
+        # gets its own stage column; bit polarities sharing a rotation are a nuisance
+        # and max-reduce. The max does not vectorise, so the common `use_max == false`
+        # case (cells never collide) uses a plain SIMD store.
         rotation_idx = (q - 1) ÷ num_bit_combos
         dst_col = rotation_idx + 1
         if !use_max
@@ -195,74 +155,46 @@ end
                                       num_blocks, block_size, row_offset, sub_block_ffts,
                                       tiled_phase_patterns_re, tiled_phase_patterns_im)
 
-Sign-pattern search step for one bit-edge alignment when per-coherent-period signs vary
-(secondary-code rotation search), over a fully materialised coherent integration matrix.
-Splits each column into `num_coh_periods` sub-blocks of `num_blocks` rows each (one per
-coherent code period) and computes one column FFT per sub-block. Then, for each pattern
-column, accumulates `tiled_phase_patterns[ω, p, q] * sub_block_FFT_p[ω]` over the
-`num_coh_periods` sub-blocks and writes `|result|²` into `noncoherent_integration_buf`.
+Test reference of the secondary-code rotation search for one bit-edge alignment, over a
+fully materialised coherent integration matrix. Splits each column into `num_coh_periods`
+sub-blocks of `num_blocks` rows (one per coherent code period), FFTs each, and writes
+`|Σ_p tiled_phase_patterns[ω, p, q] · sub_block_FFT_p[ω]|²` into
+`noncoherent_integration_buf`.
 
-The `num_sign_patterns` pattern columns are the Cartesian product of
-`num_secondary_rotations` secondary-code rotations and `num_bit_combos = 2^(num_bits−1)`
-bit polarities (rotation-major, bit-minor; see [`sign_patterns`](@ref)). Each rotation
-is a distinct code phase and gets its own `samples_per_code`-wide cp slice; the
-`num_bit_combos` polarities sharing a rotation are collapsed into that slice by a cell-wise
-max (the data sign is a nuisance hypothesis). The buffer's cp axis must therefore be at least
-`(num_sign_patterns ÷ num_bit_combos) * samples_per_code` wide.
-
-The sign varies per coherent period (secondary code), so the column is split into one
-sub-block per period; `tiled_phase_patterns` holds the per-(ω, p, q) complex coefficient.
-Bits enter as aligned whole bits only (`row_offset` shifts them cyclically); production
-searches them as linear segments instead ([`_fill_hypothesis_signs!`](@ref)), so this
-reference matches production only for one-pattern-per-rotation searches.
+The `num_sign_patterns` patterns are `num_secondary_rotations` rotations × `num_bit_combos
+= 2^(num_bits−1)` bit polarities (rotation-major, bit-minor; see [`sign_patterns`](@ref)).
+Each rotation gets its own `samples_per_code`-wide cp slice, into which its polarities
+max-reduce, so the buffer's cp axis must be at least
+`(num_sign_patterns ÷ num_bit_combos) * samples_per_code` wide. Bits enter as aligned
+whole bits only (`row_offset` shifts them cyclically), whereas production searches linear
+segments ([`_fill_hypothesis_signs!`](@ref)), so this matches production only for
+one-pattern-per-rotation searches.
 
 ## Inter-sub-block phase ramp (LongL5I equivalence)
 
-A naive `Σ_p sign[p] · sub_block_FFT_p[ω]` combination (the previous form of this kernel)
-is matched-filter optimal only when the true Doppler lands on the coarse `1 / (T_code)`
-sub-block FFT grid. Between grid points the inter-sub-block phase rotates by some
-`δ ∈ (0, 2π)` per code period that ±1 cannot fit, losing 3–8 dB of coherent gain. The fix
-is to recognise that a length-`num_doppler_bins` column FFT decomposes as
-
-    FFT_total(x)[ω] = Σ_p exp(-2πi · p · s / num_coh_periods) · sub_block_FFT_p[ω],
-                                                                       s = ω mod num_coh_periods
-
-so the optimal NH10-rotation-aware combination at fine-bin class `s` is
-
-    Σ_p NH10[(p+r) mod L] · exp(-2πi · p · s / num_coh_periods) · sub_block_FFT_p[ω].
-
-`tiled_phase_patterns_re/im[ω, p, q]` are the compact `(num_coh_periods, num_patterns,
-num_coh_periods)` phasor of [`combined_phase_patterns`](@ref) pre-tiled along ω AND
-split into Float32 real/imag arrays so the kernel inner loop drives Float32 SIMD;
-see [`tile_phase_patterns`](@ref) for the layout. This buys the LongL5I full-FFT
-sensitivity (≈5 dB) with a combine loop that runs slightly faster than the previous
-±1 ComplexF32 kernel on commodity x86, because complex MACs pack better as Float32
-than as ComplexF32 in Julia today. `combine_buf_re/im` are length-`num_doppler_bins`
-Float32 scratch vectors holding the running per-ω complex accumulator in split form;
-they live in `AcquisitionScratch` alongside `col_buf`.
+The patterns carry the inter-sub-block DFT phase ramp of
+[`combined_phase_patterns`](@ref), which makes the combination a full
+length-`num_doppler_bins` column FFT: the LongL5I full-FFT sensitivity (≈5 dB more than a
+±1 combine). `tiled_phase_patterns_re/im[ω, p, q]` are those phasors tiled along ω and
+split into Float32 real/imag arrays ([`tile_phase_patterns`](@ref)): complex MACs pack
+better into Float32 SIMD than as ComplexF32, so this costs no more than a ±1 ComplexF32
+combine. `combine_buf_re/im` are length-`num_doppler_bins` Float32 scratch vectors
+holding the split per-ω accumulator.
 
 ## Per-column block alignment
 
-A fixed sub-block partition (`row_offset` constant across columns) makes one NH10 chip
-correspond to one sub-block *only* when the primary-code wrap lands at sample 0 of every
-sub-block — i.e. at `code_phase == 0`. At any other code phase the wrap drifts inside the
-sub-block, each sub-block carries a fractional mix of two consecutive NH10 chips, and no
-discrete ±1 rotation hypothesis matches the mix. Worst case (wrap at 50% of the block)
-burns ~6.5 dB of coherent gain and flattens the Doppler spectrum.
+A fixed sub-block partition maps one NH10 chip to one sub-block only at
+`code_phase == 0`. Elsewhere the primary-code wrap falls inside a sub-block, which then
+mixes two NH10 chips that no ±1 hypothesis matches — up to ~6.5 dB lost at a wrap
+mid-block. The wrap sample of column `c` is
+`W(c) = _fmdbzp_column_to_tau(c-1, num_blocks, block_size)`, so the row shift
+`s(c) = round(W(c)/block_size) mod num_blocks` snaps the sub-blocks to the nearest NH10
+chip boundary, leaving at most half a block (≈ `1/(2*num_blocks)` code period) of
+misalignment. The shift is the same for every sub-block of the column, so its phase
+factor drops out of `|·|²`.
 
-The wrap sample for code-phase column `c` is exactly
-`W(c) = _fmdbzp_column_to_tau(c-1, num_blocks, block_size)`, so we can pick a per-column
-row shift `s(c) = round(W(c)/block_size) mod num_blocks` that snaps each sub-block to the
-nearest NH10 chip boundary. Residual misalignment is at most half a block_size
-(≈ `1/(2*num_blocks)` of a primary-code period) regardless of code phase. The shift is
-applied uniformly to every sub-block in the column, so the cross-sub-block Doppler phase
-relationship is preserved (the overall phase factor — even with the complex combined
-phasor — vanishes in `|·|²` because it factors out of the sum over `p`).
-
-`sub_block_ffts` must have at least `num_coh_periods` columns.
-
-Reference/test wrapper: delegates to [`_rotation_column!`](@ref) column by
-column. Production consumes tiles instead and never materialises the full CIM.
+`sub_block_ffts` must have at least `num_coh_periods` columns. Delegates to
+[`_rotation_column!`](@ref) column by column.
 """
 function _sign_search_step_with_rotations!(
     noncoherent_integration_buf::Matrix{Float32},
@@ -300,7 +232,6 @@ function _sign_search_step_with_rotations!(
     length(combine_buf_re) == num_doppler_bins && length(combine_buf_im) == num_doppler_bins ||
         throw(ArgumentError("combine_buf_re/im must each have length num_doppler_bins=$num_doppler_bins"))
     for col_idx in 1:samples_per_code
-        # Each rotation's cp slice column for this code phase: col_idx + r*spc.
         stage = view(noncoherent_integration_buf, :,
             range(col_idx, step = samples_per_code, length = num_rotation_blocks))
         _rotation_column!(stage, coherent_integration_matrix, col_idx, col_idx,
@@ -315,20 +246,13 @@ end
 """
     _apply_code_drift!(noncoherent_integration_buf, plan, accumulation_step_index)
 
-Circularly shift each row `w` of `noncoherent_integration_buf` by `S_CD[w]` samples to correct for
-code-phase walk-off caused by carrier Doppler during coherent integration.
+Circularly shift each sorted-Doppler row `w` of `noncoherent_integration_buf` by
+`S_CD[w]` samples to correct the code-phase walk-off caused by carrier Doppler:
+`S_CD[w] = round(doppler_hz[w] * accumulation_step_index * T_coherent * sampling_frequency_hz / center_frequency_hz)`,
+with `accumulation_step_index` the 0-based non-coherent step.
 
-`accumulation_step_index` is the 0-based incoherent step index (0 → no shift).
-`S_CD[w] = round(doppler_hz[w] * accumulation_step_index * T_coherent * sampling_frequency_hz / center_frequency_hz)`
-
-The buffer is in **sorted-Doppler row order**, so `doppler_bins[w]` directly
-gives the frequency for row `w`.
-
-Reference implementation (allocates its row scratch locally): production folds
-the drift shift into the per-column destination scatter — see
-`_accumulate_power_tile_t!` and the fused drift pilot kernels — so this
-function is only exercised by tests and the full-matrix
-[`_accumulate_noncoherent_integration_step!`](@ref) shim.
+Test reference only; production folds the shift into the destination scatter
+(`_accumulate_power_tile_t!`, the fused drift pilot kernels).
 """
 function _apply_code_drift!(noncoherent_integration_buf::Matrix{Float32}, plan::AcquisitionPlan, accumulation_step_index::Int)
     accumulation_step_index == 0 && return  # no drift on first step
@@ -336,14 +260,8 @@ function _apply_code_drift!(noncoherent_integration_buf::Matrix{Float32}, plan::
     sampling_frequency_hz = ustrip(Hz, plan.sampling_frequency)
     center_frequency_hz = ustrip(Hz, get_center_frequency(plan.signal))
     coherent_duration_s = plan.num_coherently_integrated_code_periods * plan.samples_per_code / sampling_frequency_hz
-    # On the rotation path the cp axis is `num_code_phase_bins` =
-    # `samples_per_code * num_secondary_rotations` wide, with each rotation
-    # hypothesis occupying its own `samples_per_code`-wide block. Drift is
-    # phase-walk of the primary code within ONE rotation hypothesis, so the
-    # circshift wraps inside each block — not across rotation-block boundaries
-    # (which would wrongly mix hypotheses). On the non-rotation path
-    # `num_rotation_blocks == 1` and the body collapses to the original
-    # single-circshift form.
+    # The shift wraps inside each rotation's `samples_per_code`-wide block, never
+    # across blocks, which would mix hypotheses.
     samples_per_code = plan.samples_per_code
     num_rotation_blocks = size(noncoherent_integration_buf, 2) ÷ samples_per_code
     row_buf = zeros(Float32, samples_per_code)
@@ -361,16 +279,10 @@ function _apply_code_drift!(noncoherent_integration_buf::Matrix{Float32}, plan::
     end
 end
 
-# Per-column FFT followed by `|x|²` accumulation into `accumulator`, with the
-# row written at its fftshift-permuted position. `cim` may be one column-block
-# tile of the surface; `dest_col_offset` places its columns at their global
-# code-phase positions in the accumulator. Valid only when code drift rounds
-# to zero for every row (step 0, or any step whose rounded drift is zero).
-#
-# The fftshift permutation is a fixed rotation by `shift = N ÷ 2` rows:
-#   src rows 1..N-shift    → dst rows 1+shift..N      (advance)
-#   src rows N-shift+1..N  → dst rows 1..shift        (wrap)
-# Two contiguous loops express both halves so the compiler can SIMD.
+# Per-column FFT, then `|x|²` accumulated into `accumulator` at the fftshifted row,
+# as two contiguous SIMD loops (rotation by `N ÷ 2` rows). `dest_col_offset` places a
+# column-block tile `cim` at its global code phases. Valid only when every row's code
+# drift rounds to zero.
 function _accumulate_fftshifted_power_pilot!(
     accumulator::Matrix{Float32},
     cim::Matrix{ComplexF32},
@@ -395,21 +307,12 @@ function _accumulate_fftshifted_power_pilot!(
     end
 end
 
-# Per-column FFT followed by `|x|²` accumulation with per-row code-drift column
-# shift AND fftshift row permutation, folded into one pass (Issue #62).
-#
-# `code_drift_shifts` is indexed by SORTED-Doppler row (it is filled from
-# `plan.doppler_bins[row]`), pre-normalised to `[0, samples_per_code)` by
-# `_fill_code_drift_shifts!` so the inner loop replaces `mod(c-1+shift, spc)+1`
-# with a single conditional subtract. Raw FFT bin `r` lands in sorted row
-# `fftshift_perm[r]`, so its drift is that DESTINATION row's shift
-# `code_drift_shifts[fftshift_perm[r]]` — not `[r]` (Issue #74: `[r]` applied
-# the shift of the row half the searched band away). This matches the
-# sign-search path (`_accumulate_power_tile_t!`), which drifts in sorted-row order.
-# The caller must dispatch to the non-drift kernel when every row's drift
-# rounds to 0 (step 0, or any step whose rounded drift is zero — at the
-# L1CA / 5 MHz / N_coh=1 grid that's true for every step up to N_nc≈8, so the
-# early-exit covers the dominant simple-path case).
+# As above, with the per-row code-drift column shift folded into the same pass (#62).
+# `code_drift_shifts` is indexed by sorted-Doppler row and normalised to
+# `[0, samples_per_code)` (a conditional subtract replaces `mod`). Raw bin `r` takes the
+# drift of its destination row `fftshift_perm[r]`, not of row `r` (#74). The caller
+# uses the non-drift kernel when every drift rounds to 0, as at L1CA / 5 MHz /
+# N_coh=1 for every step up to N_nc≈8.
 function _accumulate_fftshifted_power_drift_pilot!(
     accumulator::Matrix{Float32},
     cim::Matrix{ComplexF32},
@@ -434,17 +337,10 @@ function _accumulate_fftshifted_power_drift_pilot!(
     end
 end
 
-# Fill `shifts[r]` with the row-r column shift from `_apply_code_drift!`,
-# normalised to `[0, samples_per_code)` so the hot loops can drop `mod` for a
-# single conditional subtract. Returns `true` if any shift rounded to non-zero
-# (caller dispatches to the drift-folded kernels) or `false` if every row's
-# drift rounds to 0 (caller uses the cheaper non-drift kernels — the typical
-# case at low-fs / short-T_coh grids).
-#
-# `shifts[i]` belongs to the `i`-th row a Doppler pass contributes to the
-# stitched grid (stitched row `rows.dest_offset + i`, see `PassRows`) — its
-# drift follows that row's true (global) Doppler, not the offset from the pass
-# centre.
+# Fill `shifts[i]` with the code-drift shift of `_apply_code_drift!`, normalised to
+# `[0, samples_per_code)`, for stitched row `rows.dest_offset + i` (its global
+# Doppler, not the offset from the pass centre). Returns whether any shift is
+# non-zero, selecting the drift-folded kernels over the cheaper non-drift ones.
 function _fill_code_drift_shifts!(shifts::Vector{Int}, plan::AcquisitionPlan,
                                   accumulation_step_index::Int, rows::PassRows)
     if accumulation_step_index == 0
@@ -467,10 +363,8 @@ function _fill_code_drift_shifts!(shifts::Vector{Int}, plan::AcquisitionPlan,
     return has_drift
 end
 
-# Scatter `src` into `dst` applying fftshift row permutation (accumulating).
-# For even num_doppler_bins — the only case in practice — this is a top/bottom
-# half swap, which SIMDs. For odd N, fall back to the indexed scatter (the
-# permutation isn't a pure swap in that case).
+# Accumulate `src` into `dst` with the fftshift row permutation: a SIMD half swap
+# for even `num_doppler_bins` (the practical case), an indexed scatter for odd.
 function _scatter_fftshift_accumulate!(dst::Matrix{Float32}, src::Matrix{Float32}, fftshift_perm::Vector{Int}, samples_per_code::Int)
     num_doppler_bins = size(src, 1)
     if iseven(num_doppler_bins)
@@ -505,10 +399,9 @@ const _EMPTY_SIGN_PATTERNS = Matrix{Float32}(undef, 0, 0)
     plan.num_bits == 1 && plan.bit_edge_search_steps == 1 &&
     !_rotation_search_active(plan)
 
-# The pilot and sign-search paths share the transposed tile
-# `scratch.coherent_tile_t`. Build tile `col_block_idx` into it: Doppler-transformed
-# on the pilot path; left before the Doppler FFT on the sign-search path, where
-# each hypothesis runs its own FFT over a sign-modulated copy (`_sign_search_tile_power!`).
+# Build tile `col_block_idx` into `scratch.coherent_tile_t`: Doppler-transformed on
+# the pilot path, before the Doppler FFT on the sign-search path, where each
+# hypothesis transforms its own sign-modulated copy (`_sign_search_tile_power!`).
 function _build_search_tile_t!(
     scratch,
     signal_block_ffts::AbstractMatrix{ComplexF32},
@@ -549,21 +442,17 @@ end
 """
     _sign_search_tile_power!(scratch, tile_t, patterns, rotation_idx, col_block_idx, plan)
 
-Sign search for one column-block tile and one secondary-code rotation: the
-Doppler-domain power `|·|²` of every sign hypothesis of rotation `rotation_idx`
-— bit polarities at every bit-edge alignment, see
-[`_fill_hypothesis_signs!`](@ref) — max-reduced. `patterns` holds one
-secondary-code pattern per rotation (`(num_coh_periods, num_rotations)`, see
-[`sign_patterns`](@ref)); without a rotation search it is a single all-`+1`
-column. `tile_t` is the transposed `(block_size, num_doppler_bins)` coherent
-tile BEFORE the Doppler FFT ([`_build_coherent_tile_t!`](@ref)); it is left
-untouched.
+Sign search for one column-block tile and one secondary-code rotation: the max over
+the Doppler-domain `|·|²` of every sign hypothesis of rotation `rotation_idx` (bit
+polarities at every bit-edge alignment, see [`_fill_hypothesis_signs!`](@ref)).
+`patterns` is `(num_coh_periods, num_rotations)` (see [`sign_patterns`](@ref)), a
+single all-`+1` column without a rotation search. `tile_t` is the transposed
+`(block_size, num_doppler_bins)` coherent tile before the Doppler FFT
+([`_build_coherent_tile_t!`](@ref)) and is left untouched.
 
-Returns a `(block_size, num_doppler_bins)` matrix in raw (un-fftshifted)
-Doppler-bin order, ready for `_stream_power_tile_t!` /
-`_accumulate_power_tile_t!`: `scratch.modulated_tile` (complex — power
-is `abs2`) when the rotation has a single hypothesis, else
-`scratch.hypothesis_power` (power).
+Returns a `(block_size, num_doppler_bins)` matrix in raw Doppler-bin order:
+`scratch.modulated_tile` (complex; power is `abs2`) for a single hypothesis, else
+`scratch.hypothesis_power`.
 
 ## Algorithm
 
@@ -580,21 +469,17 @@ with `nb = num_blocks` and `sign_q[k]` the pattern's sign in coherent period
 
     |combine_q[ω]|² = |FFT_N(x ⊙ ŝ_q)[ω]|²,   ŝ_q[m] = sign_q[((m - off) mod N) ÷ nb]
 
-`off` is the per-column block alignment of
-[`_sign_search_step_with_rotations!`](@ref), which inside one tile takes only
-two values, on two contiguous code-phase ranges (see
-`_tile_row_offsets`). So each hypothesis is one sign-modulated copy
-of the tile and one dim-2 Doppler FFT, vectorised across code phases — the
-same transform as the simple path.
+`off` is the per-column block alignment of [`_sign_search_step_with_rotations!`](@ref),
+which takes two values on two contiguous code-phase ranges of a tile
+(`_tile_row_offsets`). So each hypothesis is one sign-modulated copy of the tile and one
+dim-2 Doppler FFT across code phases, the same transform as the simple path.
 
 ## Bits
 
-At each bit-edge alignment the window splits into bit segments
-(`_edge_alignment`), each with an unknown sign. When an alignment has at least twice
-as many sign combinations as segments, the FFT's linearity is used instead: each segment
-(the tile masked to that segment, secondary code applied) is transformed once,
-and the combinations are enumerated in Gray-code order, so each costs one
-complex add per cell instead of an FFT.
+At each bit-edge alignment the window splits into bit segments (`_edge_alignment`) of
+unknown sign. With at least twice as many sign combinations as segments, each segment is
+transformed once instead and the combinations are enumerated in Gray-code order, one
+complex add per cell each.
 """
 function _sign_search_tile_power!(
     scratch,
@@ -715,12 +600,10 @@ end
     return power
 end
 
-# Per-column block alignment of the sign search (see
-# `_sign_search_step_with_rotations!`) for the tile `col_block_idx`. The row
-# shift `round(W(c) / block_size) mod num_blocks` of code-phase column `c` is
-# `off_lo` for the tile's local columns `1:split` and `off_hi` for
-# `split+1:block_size`: within a tile the wrap sample `W(c)` grows by one per
-# column from a multiple of `block_size`, so the rounding steps up exactly once.
+# Per-column block alignment (see `_sign_search_step_with_rotations!`) of tile
+# `col_block_idx`: `off_lo` for local columns `1:split`, `off_hi` after. Within a tile
+# `W(c)` grows by one per column from a multiple of `block_size`, so the rounded
+# shift steps up exactly once.
 @inline function _tile_row_offsets(col_block_idx::Int, num_blocks::Int, block_size::Int)
     off_lo = (num_blocks - col_block_idx) % num_blocks
     off_hi = (off_lo + 1) % num_blocks
@@ -750,11 +633,9 @@ end
 """
     _sign_search_reference_step!(buf, cim, plan, patterns, col_fft_plan)
 
-Reference (test-only) sign search over a fully materialised coherent integration
-matrix, one code-phase column and one hypothesis at a time with a plain column
-FFT; production runs the tile kernel [`_sign_search_tile_power!`](@ref). Written
-independently of the kernel's helpers. For every column `c`, rotation `r`,
-bit-edge alignment `e` and bit sign combination it FFTs the column times
+Test reference of [`_sign_search_tile_power!`](@ref), written independently of its
+helpers: over a fully materialised coherent integration matrix, for every column `c`,
+rotation `r`, bit-edge alignment `e` and bit sign combination, it FFTs the column times
 
     s[m] = patterns[mod(k(m), N_coh) + 1, r + 1] · d(k(m)),   k(m) = fld(m - off, num_blocks)
 
@@ -817,14 +698,11 @@ end
 """
     _accumulate_prn_step_tiled!(nim, signal_block_ffts, plan, scratch, prn, accumulation_step_index, pass_idx)
 
-One PRN × one non-coherent step × one Doppler pass of the multistep (N_nc > 1)
-pipeline, tiled (the pass fills only its own rows of `nim`):
-for each FM-DBZP column block, build the coherent tile from the step's
-`signal_block_ffts` slice and accumulate its power into `nim` — the
-Doppler-transformed tile on the simple path, the sign-search tile kernel
-([`_sign_search_tile_power!`](@ref)) otherwise, one slice per secondary-code
-rotation. Code drift is folded into the destination columns; no intermediate
-surface is materialised.
+One PRN × one non-coherent step × one Doppler pass (its own rows of `nim`) of the
+N_nc > 1 pipeline: for each FM-DBZP column block, build the coherent tile from the
+step's `signal_block_ffts` and accumulate its power into `nim`, through
+[`_sign_search_tile_power!`](@ref) (one slice per rotation) off the simple path. Code
+drift is folded into the destination columns.
 """
 function _accumulate_prn_step_tiled!(
     nim::Matrix{Float32},
@@ -845,9 +723,6 @@ function _accumulate_prn_step_tiled!(
     patterns = simple_path ? _EMPTY_SIGN_PATTERNS : plan.sign_patterns_by_prn[prn]
 
     for col_block_idx in 0:plan.num_blocks-1
-        # Each slice's power tile is accumulated into its own
-        # `samples_per_code`-wide slice of `nim`, with the code-drift shift
-        # wrapping inside that slice.
         tile_t = _build_search_tile_t!(scratch, signal_block_ffts, prn_conj_fft,
             col_block_idx, plan, simple_path)
         for slice_idx in 0:_num_search_slices(plan)-1
@@ -866,17 +741,11 @@ end
 """
     _accumulate_noncoherent_integration_step!(noncoherent_integration_matrix, coherent_integration_matrix, plan, scratch, prn, m)
 
-For incoherent step `m` (0-based): run the column FFT (pilot/sub-bit or data/rotation),
-apply bit edge search and code drift correction, then accumulate into
-`noncoherent_integration_matrix`.
-
-Reference/test dispatcher operating on a fully materialised coherent
-integration matrix; it mirrors the routing of the tiled production driver
-[`_accumulate_prn_step_tiled!`](@ref) so kernel parity can be validated from
-tests. Sign-search staging buffers are allocated locally (this entry point is
-not on the hot path). The simple path always uses the per-column fused kernels
-— the plan's batched FFT plan is tile-shaped and does not fit a full matrix.
-Only single-grid plans are supported: the matrix is one untrimmed FM-DBZP grid.
+Test counterpart of [`_accumulate_prn_step_tiled!`](@ref) for non-coherent step `m`
+(0-based), over a fully materialised coherent integration matrix: column FFT, sign
+search, code drift, accumulate into `noncoherent_integration_matrix`. Allocates its
+sign-search buffers. The simple path uses the per-column fused kernels, since the plan's
+batched FFT plan is tile-shaped. Single-grid plans only.
 """
 function _accumulate_noncoherent_integration_step!(
     noncoherent_integration_matrix::Matrix{Float32},
@@ -892,8 +761,6 @@ function _accumulate_noncoherent_integration_step!(
         "(max_doppler_passes = 1), got $(plan.num_doppler_passes) Doppler passes"))
 
     if _simple_path_active(plan)
-        # Simple/pilot path: fused FFT+|x|²+(code-drift)+fftshift kernel writes
-        # straight into `noncoherent_integration_matrix`.
         drift_shifts = length(scratch.code_drift_shifts) == num_doppler_bins ?
             scratch.code_drift_shifts : zeros(Int, num_doppler_bins)
         has_drift = _fill_code_drift_shifts!(drift_shifts, plan, accumulation_step_index,
@@ -911,8 +778,6 @@ function _accumulate_noncoherent_integration_step!(
                 plan.fftshift_perm, drift_shifts)
         end
     else
-        # Sign search: per-column reference of the tile kernel → code drift →
-        # accumulate.
         noncoherent_integration_buf =
             zeros(Float32, num_doppler_bins, size(noncoherent_integration_matrix, 2))
         _sign_search_reference_step!(noncoherent_integration_buf, coherent_integration_matrix,
@@ -921,25 +786,18 @@ function _accumulate_noncoherent_integration_step!(
         noncoherent_integration_matrix .+= noncoherent_integration_buf
     end
 end
-# Convenience wrapper for tests and single-threaded callers — routes through
-# thread 1's scratch (see `_default_scratch`) and uses the plan's first avail PRN.
+# Uses thread 1's scratch (`_default_scratch`) and the plan's first PRN.
 _accumulate_noncoherent_integration_step!(nim, cim, plan::AcquisitionPlan, accumulation_step_index::Int) =
     _accumulate_noncoherent_integration_step!(nim, cim, plan, _default_scratch(plan),
         first(plan.prns), accumulation_step_index)
 
-# Transposed-tile counterpart of `_accumulate_fftshifted_power_pilot*!` and
-# `_accumulate_fftshifted_power_drift_pilot*!`: accumulate the power of a
-# Doppler-domain `(block_size, num_doppler_bins)` tile in raw FFT-bin order —
-# complex (see `_build_doppler_tile_t!`; power is `abs2`) or already power (see
-# `_sign_search_tile_power!`) — into the accumulator, folding the fftshift row
-# permutation and — when `has_drift` — the per-row code-drift column shift.
-# `slice_offset` places the tile in a rotation's `samples_per_code`-wide slice
-# of the effective cp axis; the drift shift wraps inside that slice. Iterates
-# sorted rows so each row's drift is a single offset over its contiguous
-# code-phase run.
-#
-# Only the tile's kept `rows` (a Doppler pass's, see `PassRows`) are
-# accumulated; `code_drift_shifts[i]` belongs to the `i`-th of them.
+# Transposed-tile counterpart of the `_accumulate_fftshifted_power*_pilot!` kernels:
+# accumulate the power of a raw-order Doppler-domain `(block_size, num_doppler_bins)`
+# tile (complex, or already power from `_sign_search_tile_power!`), folding the
+# fftshift and, when `has_drift`, the code-drift shift. `slice_offset` selects the
+# rotation's `samples_per_code`-wide slice, inside which the drift wraps. Only the
+# pass's kept `rows` (`PassRows`) are accumulated; `code_drift_shifts[i]` is for the
+# `i`-th. Iterating sorted rows makes each row's drift one offset over a contiguous run.
 function _accumulate_power_tile_t!(
     accumulator::Matrix{Float32},
     tile_t::AbstractMatrix{<:Union{ComplexF32,Float32}},

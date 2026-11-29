@@ -1,5 +1,3 @@
-# src/sign_patterns.jl
-
 # Number of bit polarity hypotheses: the first bit's sign is fixed, the
 # other `num_bits - 1` bits each take ±1.
 @inline _num_bit_combos(num_bits::Int) = 1 << (num_bits - 1)
@@ -8,23 +6,16 @@
     sign_patterns(secondary_code, prn, num_bits, num_secondary_rotations, num_coh_periods, use_secondary_code)
         -> Matrix{Float32}  # (num_coh_periods, num_patterns)
 
-Pure enumeration of ±1 sign patterns over `num_coh_periods` coherent code periods, one per
-column. Production uses only the secondary-code axis (`num_bits = 1`) and adds the
-bit signs per bit-edge alignment itself ([`_fill_hypothesis_signs!`](@ref)); the
-bit axis serves the per-column reference [`_sign_search_step_with_rotations!`](@ref).
+Enumerate ±1 sign patterns over `num_coh_periods` coherent code periods, one per column,
+as the Cartesian product (rotation-major, bit-minor) of
+- bit polarities: `2^(num_bits − 1)` patterns with `d[0] = +1` fixed;
+- secondary-code rotations: rotation `r ∈ 0..L−1` has signs
+  `get_secondary_code_chip(sec, prn, (k + r) mod L)` for `k = 0..N−1`. A single all-`+1`
+  pattern when `use_secondary_code = false` or `num_secondary_rotations == 1`.
 
-Two independent search axes:
-- Bit polarities: `2^(num_bits − 1)` patterns with `d[0] = +1` fixed.
-- Secondary-code rotations: `num_secondary_rotations` cyclic start phases, where rotation
-  `r ∈ 0..L−1` produces signs `get_secondary_code_chip(sec, prn, (k + r) mod L)` for `k = 0..N−1`.
-
-When `use_secondary_code = false` or `num_secondary_rotations == 1`, the secondary axis
-collapses to a single all-`+1` pattern and the result is exactly the bit polarity set.
-
-The two axes are combined as a Cartesian product: the resulting matrix has
-`2^(num_bits − 1) × num_secondary_rotations` columns. Within each column, the per-row
-sign is the product of the bit sign for that row's bit segment and the secondary-code
-sign for that row's coherent period.
+Production uses only the rotation axis (`num_bits = 1`) and adds bit signs per bit-edge
+alignment itself ([`_fill_hypothesis_signs!`](@ref)); the bit axis serves the reference
+[`_sign_search_step_with_rotations!`](@ref).
 """
 function sign_patterns(secondary_code, prn::Int, num_bits::Int,
                        num_secondary_rotations::Int, num_coh_periods::Int,
@@ -56,16 +47,13 @@ end
     combined_phase_patterns(patterns, num_coh_periods)
         -> Array{ComplexF32, 3}  # (num_coh_periods, num_patterns, num_coh_periods)
 
-Pre-multiply each per-period ±1 sign pattern by the inter-sub-block DFT phase
-ramp so the reference rotation kernel's ([`_rotation_column!`](@ref))
-combination across sub-blocks becomes a full length-`num_doppler_bins` column
-FFT (LongL5I-equivalent). Test/reference only: production computes that FFT
-directly ([`_sign_search_tile_power!`](@ref)). Without this ramp,
-the kernel's `Σ_p sign[p] · sub_block_FFT_p[ω]` combination is matched-filter
-optimal only when the true Doppler lands on the coarse 1-kHz sub-block FFT
-grid — between grid points the inter-sub-block phase rotates by some
-δ ∈ (0, 2π) per code period that ±1 cannot fit, losing ≈3–8 dB of coherent
-gain.
+Pre-multiply each ±1 sign pattern by the inter-sub-block DFT phase ramp so the
+reference kernel's ([`_rotation_column!`](@ref)) combination across sub-blocks becomes a
+full length-`num_doppler_bins` column FFT (LongL5I-equivalent). Test-only: production
+computes that FFT directly ([`_sign_search_tile_power!`](@ref)). Without the ramp,
+`Σ_p sign[p] · sub_block_FFT_p[ω]` is matched-filter optimal only on the coarse 1-kHz
+sub-block grid; between grid points the inter-sub-block phase rotates by a δ per code
+period that ±1 cannot fit, losing ≈3–8 dB.
 
 A length-N column FFT decomposes exactly as
 
@@ -75,24 +63,16 @@ so the optimal NH10-rotation-aware combination at fine-bin class `s` is
 
     Σ_p NH10[(p+r) mod L] · exp(-2πi · p · s / N_coh) · sub_block_FFT_p[ω].
 
-We pre-compute `out[p+1, q, s+1] = patterns[p+1, q] · exp(-2πi · p · s / N_coh)`
-once per plan, so the kernel inner loop just multiplies `out[:, q, s+1]` against
-the sub-block FFT column at each ω. The phase ramp depends only on (p, s) and
-is independent of (bit polarity, rotation), so the same `phase_ramp[p, s]`
-table is reused across every pattern column.
-
-`s = ω mod num_coh_periods` indexes the `num_coh_periods` distinct fine
-classes — every ω in raw FFT-bin order shares the phase ramp with all other ω
-that have the same residue mod `num_coh_periods`.
+so `out[p+1, q, s+1] = patterns[p+1, q] · exp(-2πi · p · s / N_coh)` is computed once
+per plan, for each of the `num_coh_periods` fine classes `s` (raw-order ω with equal
+residue share a ramp).
 """
 function combined_phase_patterns(patterns::Matrix{Float32}, num_coh_periods::Int)
     num_patterns = size(patterns, 2)
     size(patterns, 1) == num_coh_periods || throw(ArgumentError(
         "patterns has $(size(patterns, 1)) rows but num_coh_periods=$num_coh_periods"))
     out = Array{ComplexF32, 3}(undef, num_coh_periods, num_patterns, num_coh_periods)
-    # Compute the phase factor with the divide last (same op order the user can
-    # reproduce in their head and the @test below uses): `cispi(-2 · p · s / N)`.
-    # Done once at plan_acquire time so the per-step kernel pays no cost.
+    # Divide last, the op order the tests reproduce.
     @inbounds for s in 0:num_coh_periods-1, q in 1:num_patterns, p in 0:num_coh_periods-1
         phase = cispi(-2.0f0 * p * s / num_coh_periods)   # exp(-2πi · p · s / N_coh)
         out[p + 1, q, s + 1] = patterns[p + 1, q] * phase
@@ -104,21 +84,11 @@ end
     tile_phase_patterns(combined_phase_patterns, num_doppler_bins)
         -> Array{ComplexF32, 3}  # (num_doppler_bins, num_coh_periods, num_patterns)
 
-Expand the compact `(num_coh_periods, num_patterns, num_coh_periods)` phasor
-table from [`combined_phase_patterns`](@ref) into the tiled form indexed by
-`(ω, p, q)` that the reference rotation kernel ([`_rotation_column!`](@ref))
-consumes. Test/reference only. Each row block of `num_coh_periods` ω-entries
-shares the same fine-bin class `s = (ω-1) mod num_coh_periods`, so the tile
-is just `num_blocks = num_doppler_bins / num_coh_periods` copies of the
-compact phasor.
-
-The reference kernel's inner loop wants contiguous access to both
-`tiled[ω, p, q]` and the column's zero-padded sub-block FFT `p` (at `ω`) for
-fixed `(p, q)` while ω sweeps across the column. The compact form requires looking up
-`combined[p+1, q, ((ω-1) mod num_coh_periods)+1]` per ω, which is
-SIMD-hostile (per-iteration modulo + non-contiguous coefficient). Pre-tiling
-trades a small amount of storage (`num_blocks ×` blow-up; ~120 kB per PRN at
-L5I/12 MHz) for a fully contiguous SIMD-friendly inner loop.
+Expand the compact phasor table of [`combined_phase_patterns`](@ref) into the `(ω, p, q)`
+form the test-only reference kernel [`_rotation_column!`](@ref) consumes:
+`num_doppler_bins / num_coh_periods` copies, fine class `s = (ω-1) mod num_coh_periods`.
+Looking up the compact form per ω needs a modulo and a non-contiguous load, which
+defeats SIMD; tiling costs `num_blocks×` storage (~120 kB per PRN at L5I/12 MHz).
 """
 function tile_phase_patterns(combined::Array{ComplexF32, 3}, num_doppler_bins::Int)
     num_coh_periods = size(combined, 1)

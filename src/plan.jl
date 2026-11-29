@@ -1,91 +1,71 @@
 # src/plan.jl
 
-# Per-thread mutable scratch buffers used during acquisition.
-# Allocated once per pool slot in `plan_acquire` to enable multi-threaded PRN processing.
-# Internal — not part of the public API.
+# Per-thread scratch buffers, one per pool slot, built in `plan_acquire`. Internal.
 #
-# The FM-DBZP pipeline is tiled: the coherent correlation surface is produced one
-# `(pass_fft_bins, block_size)` column-block tile at a time (per Doppler pass)
-# (`_build_coherent_tile!`) and reduced immediately. The full
-# `(num_doppler_bins, num_code_phase_bins)` power surface is materialised only
-# where it is genuinely needed: one `noncoherent_accumulator` per scratch slot
-# at `num_noncoherent_integrations > 1` (accumulation across signal segments
-# requires the surface; the PRN-outer loop bounds the count by the concurrency,
-# not the PRN count) and the per-PRN `result_buffers` when the caller opts in
-# via `store_power_bins = true`.
+# The pipeline is tiled: the coherent surface is built one `(pass_fft_bins,
+# block_size)` column-block tile at a time per Doppler pass (`_build_coherent_tile!`)
+# and reduced immediately. The full `(num_doppler_bins, num_code_phase_bins)` power
+# surface exists only as one `noncoherent_accumulator` per slot when
+# `num_noncoherent_integrations > 1`, and in the per-PRN `result_buffers` when
+# `store_power_bins = true`.
 struct AcquisitionScratch{P2,P3,P4}
     # This slot's own FFT plans. FFTL plans own their work buffers, so a plan must
-    # not be applied by two tasks at once — every kernel in the per-PRN parallel
-    # loop therefore takes its plans from the scratch slot it claimed, never from
-    # the shared `AcquisitionPlan`. (FFTL shares twiddles/kernels between plans
-    # of one size, so the per-slot copies cost a few small work buffers.)
+    # not be applied by two tasks at once: per-PRN kernels take their plans from the
+    # claimed slot, never from the shared `AcquisitionPlan`. (FFTL shares twiddles
+    # between plans of one size, so the per-slot copies are cheap.)
     double_block_bfft_plan::P2                      # in-place backward FFT (unnormalised), size fft_size
     col_fft_plan::P3                                # per-column Doppler FFT (sign-search kernels)
     doppler_fft_plan::P4                            # Doppler FFT along dim 2 of `coherent_tile_t`
     double_block_buf::Vector{ComplexF32}            # length fft_size (padded 2*block_size)
     corr_buf::Vector{ComplexF32}                    # length fft_size (padded 2*block_size)
-    # One FM-DBZP column-block tile of the coherent-integration surface:
-    # (pass_fft_bins, block_size). Every consumer after the build stage is
-    # column-oriented, so the full (pass_fft_bins, samples_per_code) matrix
-    # never needs to exist — build tile → reduce tile → next tile.
+    # One column-block tile of the coherent surface, (pass_fft_bins, block_size).
+    # Every consumer is column-oriented, so the full (pass_fft_bins,
+    # samples_per_code) matrix is never built.
     coherent_tile::Matrix{ComplexF32}
-    # The same memory as `coherent_tile`, reshaped to the transposed
-    # (block_size, pass_fft_bins) layout every production kernel uses — see
-    # `_build_coherent_tile_t!`. Only the full-matrix test references build
-    # `coherent_tile`, so sharing costs nothing.
+    # Same memory as `coherent_tile`, reshaped to the transposed (block_size,
+    # pass_fft_bins) layout the production kernels use (`_build_coherent_tile_t!`).
+    # Only the full-matrix test references use `coherent_tile`.
     coherent_tile_t::Matrix{ComplexF32}
-    # Per-code-phase running max / argmax (sorted Doppler row) over one
-    # transposed tile, for the streamed peak search: (block_size,
-    # num_secondary_rotations), one column per rotation hypothesis so a tile's
-    # rotations are folded into the peak code-phase-major (`_fold_tile_peaks`).
+    # Running per-code-phase max / argmax (sorted Doppler row) over one transposed
+    # tile for the streamed peak search, (block_size, num_secondary_rotations): one
+    # column per rotation, folded code-phase-major by `_fold_tile_peaks`.
     col_max_buf::Matrix{Float32}
     col_max_row_buf::Matrix{Int}
     col_buf::Vector{ComplexF32}                     # length pass_fft_bins
-    # Multistep (N_nc > 1) power accumulator: (num_doppler_bins,
-    # num_code_phase_bins) over the whole stitched Doppler grid. The multistep PRN loop is PRN-outer — one claimed
-    # scratch slot carries one PRN through ALL accumulation steps and extracts
-    # its result before moving on — so `min(nthreads, num_cores, num_prns)`
-    # accumulators replace the former one-per-PRN matrices (a 32-PRN search on
-    # 8 threads holds 8 surfaces instead of 32). 0×0 at N_nc == 1, where the
-    # streamed reduction needs no surface at all.
+    # N_nc > 1 power accumulator, (num_doppler_bins, num_code_phase_bins) over the
+    # stitched Doppler grid. The multistep loop is PRN-outer (a slot carries one PRN
+    # through all accumulation steps), so there are `min(nthreads, num_cores,
+    # num_prns)` surfaces, not one per PRN. 0×0 at N_nc == 1.
     noncoherent_accumulator::Matrix{Float32}
-    # Streaming-reduction state at num_noncoherent_integrations == 1: running
-    # per-row (sorted-Doppler order) power sums feeding the OppositeRow noise
-    # estimate. length num_doppler_bins; 0 on the multistep path, which reduces
-    # from the materialised per-PRN accumulator instead.
+    # N_nc == 1: running per-row (sorted-Doppler) power sums for the OppositeRow
+    # noise estimate, length num_doppler_bins. Length 0 on the multistep path.
     row_sums_buf::Vector{Float32}
-    # Single-column power scratch (length pass_fft_bins, one pass's sorted
-    # rows) for the on-demand column recompute used by subsample interpolation
-    # on the streamed path.
+    # Single-column power (length pass_fft_bins) for the streamed path's on-demand
+    # column recompute during subsample interpolation.
     col_power_buf::Vector{Float32}
     # Sign search (`_sign_search_tile_power!`: secondary-code rotations, bit
-    # polarities, bit-edge alignments), all 0-sized on the simple path:
-    # one sign-modulated, Doppler-transformed copy of `coherent_tile_t`,
-    # (block_size, pass_fft_bins) — the tile itself is reused by every hypothesis;
+    # polarities, bit-edge alignments); all 0-sized on the simple path.
+    # Sign-modulated, Doppler-transformed copy of `coherent_tile_t`, (block_size,
+    # pass_fft_bins); the tile itself is reused by every hypothesis.
     modulated_tile::Matrix{ComplexF32}
-    # the power of a rotation's hypotheses max-reduced, (block_size,
-    # pass_fft_bins) — only when a rotation has more than one hypothesis (bit
-    # polarities or bit-edge alignments), otherwise `modulated_tile` is reduced
-    # directly;
+    # Power max-reduced over a rotation's hypotheses, (block_size, pass_fft_bins).
+    # Only when a rotation has several hypotheses; else `modulated_tile` is reduced
+    # directly.
     hypothesis_power::Matrix{Float32}
-    # the per-row hypothesis signs for the tile's two code-phase ranges,
-    # (pass_fft_bins, 2);
+    # Per-row hypothesis signs for the tile's two code-phase ranges, (pass_fft_bins, 2).
     row_signs::Matrix{Float32}
-    # one Doppler-transformed tile per bit segment, (block_size,
-    # num_doppler_bins) each, for alignments whose sign combinations are
-    # combined by Gray code (`_direct_hypotheses`) — empty when none are; and the
+    # One Doppler-transformed tile per bit segment, (block_size, pass_fft_bins) each,
+    # for alignments combined by Gray code (`_direct_hypotheses`), else empty; and the
     # running segment signs of that enumeration.
     segment_tiles::Vector{Matrix{ComplexF32}}
     segment_signs::Vector{Float32}
-    # length num_code_phase_bins when per-column sums are consumed — multistep
-    # extraction via `est_signal_noise_power`, or the GlobalMean noise estimator
-    # on the streamed path. length 0 at N_nc == 1 with the (default) OppositeRow
-    # estimator, where the streaming reduction needs no column sums at all.
+    # Per-column power sums, length num_code_phase_bins when consumed (multistep
+    # extraction via `est_signal_noise_power`, or GlobalMean on the streamed path).
+    # Length 0 at N_nc == 1 with the default OppositeRow estimator.
     col_sums_buf::Vector{Float32}
-    # Row-wise code-drift shifts pre-filled per accumulation step and Doppler
-    # pass on the multistep path (drift is folded into the per-column
-    # destination scatter), one per bin the pass keeps (`doppler_bins_per_pass`).
-    # 0 on the sequential path (step 0 never drifts).
+    # Multistep path: per-row code-drift shifts, refilled per accumulation step and
+    # Doppler pass and folded into the per-column destination scatter; one per kept
+    # bin (`doppler_bins_per_pass`). Length 0 at N_nc == 1 (step 0 never drifts).
     code_drift_shifts::Vector{Int}
 end
 
@@ -100,12 +80,10 @@ struct AcquisitionPlan{S<:AbstractGNSSSignal,DS,P1,P2,P3,P4,R,E<:AbstractNoiseEs
     signal::S
     sampling_frequency::typeof(1.0Hz)
     samples_per_code::Int       # paper N_τ  — samples per code period
-    # Effective columns in the noncoherent buffer / result matrix. Equal to
-    # `samples_per_code * num_secondary_rotations` when the rotation search is
-    # active so each rotation hypothesis occupies its own (cp_within, doppler)
-    # cell instead of being collapsed by a cell-wise max. Equals `samples_per_code`
-    # otherwise. Result extraction decodes peak col as
-    # `(cp_within, rotation_idx) = ((col-1) % samples_per_code + 1, (col-1) ÷ samples_per_code)`.
+    # Code-phase columns of the noncoherent buffer / result: `samples_per_code *
+    # num_secondary_rotations` with the rotation search, so each rotation gets its own
+    # columns instead of a cell-wise max; else `samples_per_code`. A peak column decodes
+    # as `(cp_within, rotation_idx) = ((col-1) % samples_per_code + 1, (col-1) ÷ samples_per_code)`.
     num_code_phase_bins::Int
     num_blocks::Int             # paper N_step — blocks per code period (power of 2)
     block_size::Int             # paper B_size — samples per block = samples_per_code ÷ num_blocks
@@ -113,19 +91,16 @@ struct AcquisitionPlan{S<:AbstractGNSSSignal,DS,P1,P2,P3,P4,R,E<:AbstractNoiseEs
     num_bits::Int          # paper N_db  — bit periods per coherent block (1 for pilot/sub-bit)
     bit_edge_search_steps::Int          # paper N_be  — bit edge search positions (1 = disabled)
     num_noncoherent_integrations::Int
-    # Conjugated PRN FFTs: prn_conj_ffts[prn] is (fft_size, num_blocks);
-    # column k+1 = conj(FFT(PRN sub-block k zero-padded to fft_size)), precomputed
-    # to avoid conjugation in the inner loop of _build_coherent_integration_matrix!
+    # prn_conj_ffts[prn] is (fft_size, num_blocks); column k+1 = conj(FFT(PRN
+    # sub-block k zero-padded to fft_size)), conjugated here, not in the inner loop.
     prn_conj_ffts::Dict{Int,Matrix{ComplexF32}}
-    # In-place forward FFT, size fft_size (padded 2*block_size). Only used to fill
-    # `signal_block_ffts` before the per-PRN loop, on the calling task. The
-    # backward and Doppler-axis plans (the latter of size `pass_fft_bins`)
-    # the per-PRN kernels apply live in each scratch slot instead (types P2–P4,
-    # see `AcquisitionScratch`).
+    # In-place forward FFT, size fft_size. Only fills `signal_block_ffts` on the
+    # calling task; the plans the per-PRN kernels apply live in each scratch slot
+    # (P2–P4, see `AcquisitionScratch`).
     double_block_fft_plan::P1
-    # The searched Doppler grid: `num_doppler_passes * doppler_bins_per_pass`
-    # Hz values at multiples of the bin spacing, from `-(n÷2)·spacing` (the
-    # fftshifted FFT-bin order). Every result row indexes into this grid.
+    # Searched Doppler grid: `num_doppler_passes * doppler_bins_per_pass` Hz values at
+    # multiples of the bin spacing from `-(n÷2)·spacing` (fftshifted order). Result
+    # rows index into it.
     doppler_bins::DS
     # Doppler passes (issue #101, see src/doppler_passes.jl). The range is
     # searched by `num_doppler_passes` FM-DBZP passes of `pass_fft_bins`
@@ -147,84 +122,60 @@ struct AcquisitionPlan{S<:AbstractGNSSSignal,DS,P1,P2,P3,P4,R,E<:AbstractNoiseEs
     # Positive-frequency phase ramps per pass, excluding period zero. Nothing
     # for inactive passes; conjugate symmetry halves the coefficient storage.
     code_doppler_phasors::Vector{Union{Nothing,Matrix{ComplexF32}}}
-    # Signal-block FFT cache: (fft_size, num_coh*num_blocks*N_nc*num_doppler_passes).
-    # Holds FFT(signal double-block k) for EVERY accumulation segment and pass
-    # (pass-major: see `_signal_block_ffts_for_step`),
-    # precomputed serially once per acquire! call (the same total FFT work the
-    # per-segment cache used to do) and then read-only shared across the PRN
-    # loop. Caching all segments — 16 bytes per signal sample, i.e. 2× the
-    # ComplexF32 signal itself — is what lets the multistep PRN loop run
-    # PRN-outer with `min(nthreads, num_cores, num_prns)` accumulators instead
-    # of one surface per PRN, with zero recompute.
+    # Signal-block FFT cache, (fft_size, num_coh*num_blocks*N_nc*num_doppler_passes):
+    # FFT(signal double-block k) for every accumulation segment and pass (pass-major,
+    # see `_signal_block_ffts_for_step`). Filled serially once per `acquire!`, then
+    # read-only across the PRN loop. Caching all segments (16 bytes per signal sample
+    # per pass) lets the multistep loop run PRN-outer with `min(nthreads, num_cores,
+    # num_prns)` accumulators and no recompute.
     signal_block_ffts::Matrix{ComplexF32}
-    # Downconverted-segment staging (length segment_length). Filled once per
-    # accumulation step BEFORE the per-PRN parallel loop, so a single instance
-    # suffices — keeping it out of the per-thread scratch pool saves
-    # (nthreads-1) × segment_length × 8 bytes.
+    # Downconverted segment (length segment_length), filled once per accumulation
+    # step before the per-PRN loop, so one instance serves all threads.
     downconverted_samples::Vector{ComplexF32}
-    fftshift_perm::Vector{Int}               # length pass_fft_bins — pre-computed fftshift row permutation
-    # Per PRN: holds a copy of power_bins when the caller of `acquire!` passes
-    # store_power_bins=true. Initialised to `nothing` and allocated on the first
-    # opt-in call per PRN; subsequent calls reuse the same matrix in-place.
+    fftshift_perm::Vector{Int}               # length pass_fft_bins — fftshift row permutation
+    # Per PRN: a copy of power_bins when `acquire!` gets `store_power_bins = true`;
+    # `nothing` until the first such call, then reused in place.
     result_buffers::Vector{Union{Nothing,Matrix{Float32}}}
     prns::Vector{Int}
-    # Hard-capped per-thread scratch pool. The per-PRN work runs as
-    # `min(nthreads, num_cores)` spawned chunk tasks, so `thread_scratch` holds
-    # exactly that many scratches and a chunk claims a free slot for the duration
-    # of each PRN (via `scratch_free` / `scratch_lock`) rather than indexing by
-    # `Threads.threadid()`. That bounds the footprint at a constant
-    # `min(nthreads, num_cores)` scratches no matter how `acquire!` is scheduled
-    # (Issue #60); a `threadid()` index would instead need one slot per thread
-    # `acquire!` ever runs on — which drifts upward over a long session as the
-    # chunk tasks land on different threads, a risk for a 24/7 receiver.
-    # All slots are built up front (the size is known here), so the plan's
-    # construction footprint is its steady-state footprint — no first-`acquire!`
-    # spike. Since the pipeline is tiled, each scratch is small — its largest
-    # member is the (num_doppler_bins × block_size) tile, `num_blocks`× smaller
-    # than the coherent matrix it replaced — so the per-thread footprint no
-    # longer scales with `samples_per_code`. Slot 1 doubles as the ambient
-    # single-threaded scratch — see `_default_scratch`.
+    # Scratch pool of `min(nthreads, num_cores, num_prns)` slots. A chunk task claims
+    # a free slot per PRN (`scratch_free` / `scratch_lock`) instead of indexing by
+    # `Threads.threadid()`, which would need one slot per thread `acquire!` ever ran
+    # on and grow over a long (24/7) session (Issue #60). All slots are built up
+    # front, so the construction footprint is the steady-state footprint. Slots are
+    # tile-sized (nothing scales with `samples_per_code`), plus one
+    # `noncoherent_accumulator` each at N_nc > 1. Slot 1 doubles as the ambient
+    # single-threaded scratch (`_default_scratch`).
     thread_scratch::Vector{AcquisitionScratch{P2,P3,P4}}
     scratch_free::Vector{Int}        # indices of currently-free slots in `thread_scratch`
     scratch_lock::Threads.SpinLock   # guards `scratch_free`
-    # One search per plan at a time — the contract `_claim_scratch!` describes,
-    # here as an enforced invariant rather than a comment. `acquire!` holds this
-    # for its own duration; `acquire_stream!` holds it from the call until the
-    # search task finishes, which may be long after the call returned. A second
-    # search on a plan that is still in use throws `PlanInUseError` instead of
-    # quietly writing the same buffers from two tasks.
+    # One search per plan at a time (`_claim_plan!`): `acquire!` holds this for its
+    # duration, `acquire_stream!` until its search task finishes, possibly long after
+    # the call returned. A second search throws `PlanInUseError` instead of writing
+    # the same buffers from two tasks.
     in_use::Threads.Atomic{Bool}
     # Cooperative cancellation for `acquire_stream!`: set when a consumer stops
-    # early, read by the PRN loop between PRNs (`_run_prn_chunk`). Lives on the
-    # plan because the plan hosts exactly one search at a time, so there is
-    # nowhere else it would have to be threaded through to. Reset by
-    # `_claim_plan!`, so every search starts uncancelled.
+    # early, checked between PRNs (`_run_prn_chunk`), reset by `_claim_plan!`. Lives
+    # on the plan because a plan hosts one search at a time.
     cancelled::Threads.Atomic{Bool}
-    # Cooperative-preemption stride: the per-PRN kernels `yield()` after every
-    # `preempt_block_stride` FM-DBZP code blocks, bounding how long a chunk task
-    # can hold a thread against a co-resident soft-real-time task (Issue #89).
-    # `0` disables it — the default, and exactly today's behaviour. Derived from
-    # the `max_blocking_time` keyword by `_calibrate_preempt_stride!`, which
-    # needs the finished plan to time a PRN pass, hence the `Ref`: it is written
-    # once at the end of `plan_acquire` and read-only from then on.
+    # The per-PRN kernels `yield()` every `preempt_block_stride` code blocks, bounding
+    # how long a chunk task holds a thread against a co-resident soft-real-time task
+    # (Issue #89); `0` (default) disables it. Set once from `max_blocking_time` by
+    # `_calibrate_preempt_stride!`, which needs the finished plan, hence the `Ref`.
     preempt_block_stride::Base.RefValue{Int}
-    # Pre-allocated results buffer, concrete-typed to avoid boxing allocations
+    # Concrete-typed to avoid boxing allocations.
     acq_results_buf::Vector{R}
-    # Singleton selecting the noise-power estimator used by `est_signal_noise_power`.
+    # Noise-power estimator used by `est_signal_noise_power`.
     noise_estimator::E
     # Secondary-code rotation search configuration.
     use_secondary_code::Bool
     max_secondary_code_rotations::Int
-    # Derived: number of secondary-code rotation phases to enumerate. Equals
-    # get_secondary_code_length(signal, prn) when the search is active, else 1.
+    # Rotation phases to enumerate: the secondary-code length when the search is
+    # active, else 1.
     num_secondary_rotations::Int
-    # Pre-computed ±1 secondary-code pattern per rotation, (num_coh_periods,
-    # num_secondary_rotations) per PRN — a single all-+1 column without a
-    # rotation search — consumed by `_sign_search_tile_power!`, which adds the
-    # bit signs itself. Built once in `plan_acquire`. Empty on the simple
-    # path. For PRN-independent patterns (no rotation, or shared
-    # secondary code) the same matrix value is stored under every PRN key — keeps
-    # the lookup uniform without per-call allocation.
+    # ±1 secondary-code pattern per rotation, (num_coh_periods,
+    # num_secondary_rotations) per PRN (one all-+1 column without a rotation search),
+    # for `_sign_search_tile_power!`, which adds the bit signs. Empty on the simple
+    # path. PRN-independent patterns share one matrix under every PRN key.
     sign_patterns_by_prn::Dict{Int,Matrix{Float32}}
     # CFAR null distribution of a cell that is the max over several sign
     # hypotheses (bit polarities × bit-edge alignments, per rotation);
@@ -265,10 +216,8 @@ function Base.showerror(io::IO, ::PlanInUseError)
         """)
 end
 
-# Take exclusive ownership of the plan for one search. `acquire!` holds it for the
-# duration of the call; `acquire_stream!` from the call until its search task is done.
-# Also clears the cancellation flag, so a plan reused after a cancelled stream starts
-# from a clean slate.
+# Take exclusive ownership of the plan for one search (see `in_use`) and clear the
+# cancellation flag left by a cancelled stream.
 function _claim_plan!(plan::AcquisitionPlan)
     Threads.atomic_cas!(plan.in_use, false, true) === false || throw(PlanInUseError())
     plan.cancelled[] = false
@@ -298,13 +247,12 @@ Length the inner double-block correlation FFT is zero-padded to: the smallest
 `n >= double_block_size` of the form `2^a` times at most two factors from
 `{3, 5, 7}` (e.g. 250 → 256, 1250 → 1280, 2046 → 2048, 6250 → 6272).
 
-`samples_per_code` — hence `block_size` — is fixed by the sampling frequency and
-can carry large or awkward prime factors (16.368 MHz → 2046 = 2·3·11·31; 5 MHz →
-1250 = 2·5⁴). FFTL is fastest on power-of-two-heavy lengths: over 2·block_size
-in 128–13000, this rule is within ~0.5% (geometric mean, worst 1.18×) of the
-fastest length found by exhaustively timing every 7-smooth candidate up to
-+35%, whereas padding to the next 7-smooth size is 24% slower on average and up
-to 2.1× slower (radix-5 chains such as 1250 = 2·5⁴ and 6250 = 2·5⁵).
+`block_size` follows from the sampling frequency and can carry awkward prime factors
+(16.368 MHz → 2046 = 2·3·11·31; 5 MHz → 1250 = 2·5⁴), while FFTL is fastest on
+power-of-two-heavy lengths. Over 2·block_size in 128–13000, this rule is within
+~0.5% (geometric mean, worst 1.18×) of the fastest 7-smooth length up to +35% found
+by exhaustive timing; the next 7-smooth size is 24% slower on average and up to
+2.1× slower (radix-5 chains such as 1250 = 2·5⁴ and 6250 = 2·5⁵).
 """
 function _inner_fft_size(double_block_size::Int)
     n = double_block_size
@@ -314,24 +262,19 @@ function _inner_fft_size(double_block_size::Int)
     return n
 end
 
-# Slot 1 of the pool is the ambient single-threaded scratch reused by `acquire!`
-# (downconversion + signal-block FFT precompute happen before the per-PRN parallel
-# loop) and by test/REPL call sites that drive the kernels directly. Naming this
-# convention here keeps it from being re-implemented as `plan.thread_scratch[1]`
-# across the codebase.
+# Slot 1 is the ambient single-threaded scratch, used by `acquire!` before the
+# per-PRN loop (downconversion, signal-block FFTs) and by test/REPL code that drives
+# the kernels directly.
 _default_scratch(plan::AcquisitionPlan) = plan.thread_scratch[1]
 
-# Claim an exclusive scratch slot from the pool. Returns `(scratch, slot)`; the
-# caller MUST return the slot via `_release_scratch!` (use try/finally).
+# Claim an exclusive scratch slot. Returns `(scratch, slot)`; the caller MUST return
+# the slot via `_release_scratch!` (try/finally).
 #
-# One search per plan at a time is enforced by `_claim_plan!`, and the PRN loop
-# spawns at most as many chunks as there are slots, so the free list is never
-# empty and this is just a pop. The retry loop is therefore unreachable; it is
-# kept as a belt-and-braces guard that waits for a slot rather than allocating
-# beyond the pool, preserving the hard cap if a future caller ever drives the
-# kernels outside `acquire!`. It yields rather than spins, so a waiting task
-# hands its thread back instead of denying it to the chunk that is about to
-# release the slot.
+# `_claim_plan!` allows one search per plan and the PRN loop spawns at most one
+# chunk per slot, so the free list is never empty. The retry loop is a guard that
+# waits rather than allocating beyond the pool if a caller ever drives the kernels
+# outside `acquire!`; it yields rather than spins, so it does not starve the chunk
+# about to release a slot.
 @inline function _claim_scratch!(plan::AcquisitionPlan)
     idx = 0
     while true
@@ -357,19 +300,16 @@ end
 """
     _precompute_prn_ffts!(prn_ffts, signal, prn, sampling_frequency, samples_per_code, num_blocks, block_size, fft_size, fft_plan)
 
-Populate `prn_ffts[prn]` with a `(fft_size, num_blocks)` matrix.
-Column `k+1` (1-indexed) holds `FFT([code[k*block_size+1:(k+1)*block_size] ; zeros(fft_size-block_size)])`,
-i.e. the FFT of PRN sub-block `k` zero-padded to `fft_size` (the fast inner
-FFT length chosen in `plan_acquire`, `>= 2*block_size`).
+Populate `prn_ffts[prn]` with a `(fft_size, num_blocks)` matrix whose column `k+1`
+holds `conj(FFT([code[k*block_size+1:(k+1)*block_size] ; zeros(fft_size-block_size)]))`:
+PRN sub-block `k` zero-padded to `fft_size` (`>= 2*block_size`, see `_inner_fft_size`).
 
 ## Algorithm
 
-The coherent integration matrix cell `[row_k, col_block_r]` correlates signal double-block `k` with PRN
-sub-block `(k + r) mod num_blocks` (Prasad 2009, Steps 3 & 5). Each row `k` of the coherent integration matrix
-uses a different PRN sub-block depending on which column block `r` is being filled, with the
-sub-block index wrapping circularly. Together, all num_blocks sub-blocks tile the full samples_per_code-chip
-PRN, so every chip contributes to the correlation — giving full samples_per_code-chip correlation gain rather
-than the block_size gain that would result from using a single sub-block for all rows.
+Coherent-matrix cell `[row_k, col_block_r]` correlates signal double-block `k` with
+PRN sub-block `(k + r) mod num_blocks` (Prasad 2009, Steps 3 & 5). Across the column
+blocks the sub-blocks tile the whole code, giving the full `samples_per_code`
+correlation gain rather than the `block_size` gain of a single sub-block.
 """
 function _precompute_prn_ffts!(
     prn_conj_ffts::Dict{Int,Matrix{ComplexF32}},
@@ -389,19 +329,18 @@ function _precompute_prn_ffts!(
         fft_buf .= 0
         fft_buf[1:block_size] .= ComplexF32.(prn_code[block_idx*block_size+1:(block_idx+1)*block_size])
         mul!(fft_buf, fft_plan, fft_buf)
-        @. conj_fft_matrix[:, block_idx+1] = conj(fft_buf)   # store conjugate — avoids conj in inner loop
+        @. conj_fft_matrix[:, block_idx+1] = conj(fft_buf)
     end
     prn_conj_ffts[prn] = conj_fft_matrix
 end
 
-# Number of full bit periods in the coherent window, validating its length and
-# `bit_edge_search_steps` against `code_periods_per_bit` (0 for a pilot, which
-# broadcasts no bits and so has no bit edge to search). A window of at most one bit
-# holds one bit (num_bits = 1) with at most one transition, which the bit-edge
-# search places at `bit_edge_search_steps` evenly spaced code-period boundaries
-# (see `_edge_alignment`), so the step count must divide the window. A longer
-# window must span a whole number of bit periods so the FM-DBZP sub-block
-# structure is consistent, and the step count must divide the bit period.
+# Number of full bit periods in the coherent window (paper N_db), validating the
+# window and `bit_edge_search_steps` against `code_periods_per_bit` (0 for a pilot:
+# no bits, no edge). A window of at most one bit holds one bit with at most one
+# transition, searched at `bit_edge_search_steps` evenly spaced code-period
+# boundaries (`_edge_alignment`), so the step count must divide the window. A longer
+# window must span whole bits for a consistent FM-DBZP sub-block structure, and the
+# step count must divide the bit period.
 function _num_bits(signal, code_periods_per_bit, num_coherently_integrated_code_periods,
                    bit_edge_search_steps)
     if code_periods_per_bit == 0
@@ -428,21 +367,18 @@ end
 """
     plan_acquire(signal, sampling_frequency, prns; kwargs...) -> AcquisitionPlan
 
-Pre-compute an acquisition plan for FM-DBZP acquisition.
+Pre-compute an FM-DBZP acquisition plan: buffers, FFT plans, conjugated PRN FFTs,
+and the compiled plan-dependent kernels. Compilation is per plan *shape* (sampling
+frequency, coherent and non-coherent lengths, Doppler grid, search path), so the
+first plan of a shape the package image does not cover takes one to two seconds
+longer. The first [`acquire!`](@ref) still compiles the sample-type-dependent part
+(~0.4 s); see [Avoiding first-call latency](@ref) to move all of it into your own
+package's precompilation.
 
-Allocates all buffers, computes FFT plans, pre-computes conjugated PRN FFTs, and
-compiles the plan-dependent part of the search (the FFT kernels and the per-PRN
-kernels). Compilation is per plan *shape* — sampling frequency, coherent and
-non-coherent lengths, Doppler grid, search path — so the first plan of a shape
-the package image does not cover takes one to two seconds longer; later plans of that
-shape do not. The first [`acquire!`](@ref) then still compiles the part that
-depends on the sample type (~0.4 s); see [Avoiding first-call latency](@ref) to
-move all of it into your own package's precompilation.
-The returned plan can be passed to [`acquire!`](@ref) repeatedly without re-allocating.
-The per-thread scratch pool is sized to `min(Threads.nthreads(), num_cores)` at the
-time of the call; start Julia with `-t N` before calling `plan_acquire` to enable
-multi-threaded acquisition. Scratch buffers are tile-sized (nothing scales with
-`samples_per_code`), so extra threads cost little memory.
+The plan can be passed to [`acquire!`](@ref) repeatedly without re-allocating. The
+per-thread scratch pool is sized to `min(Threads.nthreads(), num_cores)` at call
+time, so start Julia with `-t N` first for multi-threaded acquisition. Scratch
+buffers are tile-sized, so extra threads cost little memory.
 
 # Arguments
 
@@ -482,69 +418,56 @@ multi-threaded acquisition. Scratch buffers are tile-sized (nothing scales with
   `num_coherently_integrated_code_periods > 1`, the search jointly estimates the
   unknown secondary-code start phase, recovering the full coherent gain.
   **`num_coherently_integrated_code_periods` must then be a whole multiple of `L`**
-  (e.g. `10` for GPS L5I's NH10). A partial secondary period introduces a ±Doppler
-  sign ambiguity (a near-equal mirror peak at `-f`; issue #68) and is rejected with
-  an `ArgumentError`. `L` is per PRN: a BeiDou B1I/B3I GEO satellite carries no NH20
-  code (`L = 1`), so the constraint does not apply to it, and PRNs of different `L`
-  cannot share one rotation search — plan the GEO PRNs separately. Set `false` to opt
-  out of the search (no constraint, coarser effective gain when a secondary code is
-  present).
+  (e.g. `10` for GPS L5I's NH10); a partial period causes a ±Doppler sign ambiguity
+  (a mirror peak at `-f`; issue #68) and is rejected. `L` is per PRN: BeiDou B1I/B3I
+  GEO satellites carry no NH20 (`L = 1`), and PRNs of different `L` cannot share one
+  rotation search, so plan the GEO PRNs separately. `false` opts out (no constraint,
+  less gain when a secondary code is present).
 - `max_secondary_code_rotations`: cap on the secondary-code rotation-search size
   (default: `32`). `plan_acquire` errors if the PRNs' `L` exceeds this, before
   allocating buffers, so large-`L` signals (e.g. GPS L1C-P, `L = 1800`) fail fast.
-- `noise_estimator`: how `acquire!` estimates noise power for the CFAR
-  test statistic. Defaults to [`OppositeRowNoiseEstimator`](@ref) (averages
-  one Doppler row, robust to Doppler-conditional banding from DC offset/IF
-  spurs/narrowband interferers — recommended for real-world IF signals).
-  Pass [`GlobalMeanNoiseEstimator`](@ref) for synthetic-AWGN tests where
-  the noise floor is independent and identically distributed across the
-  grid and the lower variance of the global mean is preferred. See the
-  [Detecting Satellites](@ref) section of the guide for the rationale.
+- `noise_estimator`: noise-power estimator for the CFAR test statistic. Defaults to
+  [`OppositeRowNoiseEstimator`](@ref), which averages one Doppler row and is robust
+  to Doppler-conditional banding (DC offset, IF spurs, narrowband interferers);
+  recommended for real IF signals. [`GlobalMeanNoiseEstimator`](@ref) has lower
+  variance when the noise floor is i.i.d. across the grid, as in synthetic-AWGN
+  tests. See [Detecting Satellites](@ref) for the rationale.
 - `fft_flag`: FFT planning flag, accepted for compatibility and ignored — FFTL
   plans do not measure (default: `FFTL.MEASURE`).
 - `max_doppler_passes`: largest number of narrow Doppler passes the search may
-  be split into (default: `nothing`, automatic selection with no fixed cap).
-  When `samples_per_code` has sparse divisors,
-  the smallest `num_blocks` that reaches `min_doppler_coverage` in one FM-DBZP
-  grid can be far too large (1.542 MHz needs 257 for ±7 kHz). `plan_acquire`
-  then covers the range in several passes with a small `num_blocks` instead,
-  each downconverted to its own centre frequency, and stitches them into one
-  uniform Doppler grid. It picks this only when a cost model expects it to be
-  clearly cheaper, and keeps every searched Doppler within the edge loss a
-  single grid has on an ideal rate — see
-  [Doppler Passes](@ref) in the guide. Passes are also used when code Doppler
-  would drift by more than 0.1 chip within a coherent window. Each pass
-  compensates its centre's drift once per code period; narrower passes keep
-  the residual across the window within 0.1 chip when the pass cap permits.
-  `1` always uses the original, uncompensated single grid.
+  be split into (default: `nothing`, automatic, no fixed cap). When
+  `samples_per_code` has sparse divisors, the smallest `num_blocks` reaching
+  `min_doppler_coverage` in one grid can be far too large (1.542 MHz needs 257 for
+  ±7 kHz). `plan_acquire` then covers the range in several passes with a small
+  `num_blocks`, each downconverted to its own centre, stitched into one uniform
+  grid — only when a cost model expects it to be clearly cheaper, and keeping every
+  searched Doppler within a single ideal grid's edge loss; see
+  [Doppler Passes](@ref). Passes are also used when code Doppler would drift more
+  than 0.1 chip within a coherent window: each pass compensates its centre's drift
+  once per code period, and narrower passes keep the residual within 0.1 chip when
+  the cap permits. `1` always uses the uncompensated single grid.
 - `tune`: measure alternative Doppler layouts on this machine during planning
-  (default: `false`). Compares the model-selected layout with up to two other
-  valid layouts shortlisted by cost. Warmed `acquire!` calls time the complete
-  search, including signal preparation and the requested PRN batch. A challenger
-  must improve the measured minimum by more than 5% to replace the incumbent.
-  This increases planning time and temporarily holds candidate plans; the
-  selected layout is fixed for subsequent acquisitions. See [Measured Layout
-  Selection](@ref).
+  (default: `false`). Up to two other layouts shortlisted by cost are timed against
+  the model's choice with warmed, complete `acquire!` searches (signal preparation
+  and the requested PRN batch); a challenger must beat the measured minimum by more
+  than 5%. Planning takes longer and temporarily holds candidate plans; the chosen
+  layout is then fixed. See [Measured Layout Selection](@ref).
 - `tuning_prns`: PRN batch used for measurements (default: `prns`). Must be a
   nonempty subset of the planned PRNs. For a plan reused for single-PRN searches,
   pass e.g. `tune = true, tuning_prns = [1]` while planning all required PRNs.
 - `tuning_intermediate_frequency`: Intermediate frequency used in measurements (default:
   `0.0Hz`). Tuning uses reproducible synthetic `ComplexF32` noise and the plan's
-  actual search settings. Match this frequency and `tuning_prns` to the intended
-  workload; a different sample type or workload can have a different optimum.
+  search settings; match this and `tuning_prns` to the intended workload, since a
+  different sample type or workload can have a different optimum.
 - `max_blocking_time`: upper bound on how long the per-PRN work may hold a
-  thread without giving the Julia scheduler a chance to run something else
-  (default: `nothing`, i.e. unbounded — today's behaviour). Pass a time
-  quantity, e.g. `max_blocking_time = 100u"µs"`.
+  thread without yielding to the Julia scheduler (default: `nothing`, unbounded).
+  Pass a time quantity, e.g. `max_blocking_time = 100u"µs"`.
 
-  Julia's scheduler is cooperative: a chunk task grinding through its PRNs never
-  yields, so a co-resident soft-real-time task (a tracking loop feeding a
-  hardware correlator) waits for a whole chunk of PRNs to finish before it can
-  run. With this set, the per-PRN kernels `yield()` every few FM-DBZP code
-  blocks instead, which bounds that wait without holding any thread out of the
-  search. `plan_acquire` measures one PRN pass to convert the requested time
-  into a block stride, so the setting means the same thing across sampling
-  rates, Doppler grids and machines.
+  Julia's scheduler is cooperative, so a co-resident soft-real-time task (a
+  tracking loop feeding a hardware correlator) otherwise waits for a whole chunk of
+  PRNs. With this set, the per-PRN kernels `yield()` every few code blocks.
+  `plan_acquire` times one PRN pass to convert the time into a block stride, so the
+  setting means the same across sampling rates, Doppler grids and machines.
 
   Measured on a 1 kHz tracking loop (1 ms epoch) running alongside a continuous
   32-PRN GPS L1 C/A `acquire!` at 2.048 MHz, 8 threads, 6 × 2000 epochs — p99
@@ -558,13 +481,11 @@ multi-threaded acquisition. Scratch buffers are tile-sized (nothing scales with
   | `35µs`              | 0.040 ms | 881/s |
   | `8µs` (one block)   | 0.009 ms | 755/s |
 
-  The observed p99 tracks the requested bound closely, but it is an estimate
-  rather than a guarantee — see `_calibrate_preempt_stride!`. Each yield costs
-  on the order of 250 ns, so the throughput cost grows with how many the bound
-  implies: down to roughly an eighth of a PRN pass it stays within run-to-run
-  noise, and only the one-block extreme is visibly expensive (a solo `acquire!`
-  goes from 1.016 ms to 1.250 ms). Results never depend on the setting — a plan
-  with this set returns bit-identical results.
+  The p99 tracks the requested bound closely but is an estimate, not a guarantee
+  (see `_calibrate_preempt_stride!`). Each yield costs ~250 ns: down to roughly an
+  eighth of a PRN pass the throughput cost is within run-to-run noise; only the
+  one-block extreme is visibly expensive (a solo `acquire!` goes from 1.016 ms to
+  1.250 ms). Results are bit-identical with or without the setting.
 
 # See also
 
@@ -622,10 +543,9 @@ function _plan_acquire(
         throw(ArgumentError("bit_edge_search_steps must be 1 when num_coherently_integrated_code_periods == 1 (sub-bit mode; no bit boundary search applies), got $bit_edge_search_steps"))
     end
 
-    # Secondary-code length, per satellite like the bit period below: it is a
-    # signal's on every signal but BeiDou B1I and B3I, whose GEO satellites carry
-    # no NH20 overlay (length 1). One plan searches one set of rotations, so the
-    # satellites it is built for must agree on it whenever the rotation search runs.
+    # Secondary-code length per satellite (BeiDou B1I/B3I GEO satellites carry no NH20,
+    # length 1). One plan searches one set of rotations, so the PRNs must agree on it
+    # whenever the rotation search runs.
     secondary_code_lengths = isempty(prns) ? [get_secondary_code_length(signal)] :
                              sort!(unique(get_secondary_code_length(signal, prn) for prn in prns))
     if use_secondary_code && num_coherently_integrated_code_periods > 1 &&
@@ -637,12 +557,11 @@ function _plan_acquire(
             "PRNs separately, set num_coherently_integrated_code_periods = 1, or set " *
             "use_secondary_code = false."))
     end
-    # Agreed on whenever it matters: with mixed lengths the rotation search is off.
+    # Mixed lengths only get here with the rotation search off.
     secondary_code_length = first(secondary_code_lengths)
 
-    # Secondary-code rotation search cap. Fires before any heavy allocation so a
-    # user who hits the cap on a large-L signal (e.g. GPS L1C-P, L=1800) is not
-    # paying the cost of the plan's buffers just to learn that the search is too big.
+    # Rotation search cap, checked before any heavy allocation so large-L signals
+    # (e.g. GPS L1C-P, L=1800) fail fast.
     let L = secondary_code_length
         if use_secondary_code && L > 1 && num_coherently_integrated_code_periods > 1 && L > max_secondary_code_rotations
             throw(ArgumentError(
@@ -655,26 +574,19 @@ function _plan_acquire(
                 "(2) raise max_secondary_code_rotations to at least $L; or " *
                 "(3) set use_secondary_code = false to opt out of the rotation search."))
         end
-        # Rotation-length divisibility: when the rotation search is active, the coherent
-        # window must span a WHOLE number of secondary-code periods (N a multiple of L).
-        # Two distinct failures motivate this — both resolved by the same constraint:
+        # With the rotation search active, N must be a whole multiple of L:
         #
-        #  - N > L, non-multiple: the cyclic-rotation semantics are ill-defined; the
-        #    trailing partial period doesn't map to a clean secondary-chip sequence.
-        #  - N not a multiple of L (notably the sub-bit regime N < L, e.g. 5 ms on
-        #    GPS L5I whose NH10 has L = 10): a ±Doppler SIGN AMBIGUITY (issue #68). Over
-        #    a partial secondary period the cross-correlation between a WRONG rotation
-        #    hypothesis and the true sequence can fit a frequency-mirrored carrier almost
-        #    as well as the true rotation fits the true carrier. The rotation search then
-        #    surfaces a near-equal mirror peak at -f, and the acquired Doppler keeps a
-        #    stable magnitude but flips sign at random under noise — tracking gets seeded
-        #    ~2|f| off and never locks. The mirror cancels only when the window covers a
-        #    full secondary-code period (N % L == 0), where the periodic autocorrelation
-        #    of the secondary code is bounded.
+        #  - N > L, non-multiple: the trailing partial period has no clean cyclic
+        #    rotation.
+        #  - Any non-multiple, notably N < L (e.g. 5 ms on GPS L5I, NH10): ±Doppler sign
+        #    ambiguity (issue #68). Over a partial period a wrong rotation fits a
+        #    frequency-mirrored carrier almost as well as the true rotation fits the
+        #    true one, so a near-equal mirror peak at -f flips the Doppler sign at
+        #    random under noise and tracking is seeded ~2|f| off. Only a full period
+        #    (N % L == 0) bounds the secondary code's periodic autocorrelation.
         #
-        # For data signals this mostly coincides with the code_periods_per_bit check below
-        # (code_periods_per_bit is typically a multiple of L), but it ALSO catches the sub-bit
-        # regime N < code_periods_per_bit, which that check deliberately allows.
+        # For data signals this mostly coincides with the code_periods_per_bit check
+        # below, but also catches the sub-bit regime that check allows.
         if use_secondary_code && L > 1 &&
            num_coherently_integrated_code_periods > 1 &&
            num_coherently_integrated_code_periods % L != 0
@@ -693,28 +605,21 @@ function _plan_acquire(
         end
     end
 
-    # Samples per code period
     samples_per_code = ceil(Int, get_code_period(signal) * sampling_frequency)
 
     # Blocks per code period and Doppler passes (src/doppler_passes.jl).
     #
-    # Single grid: the smallest divisor of samples_per_code such that the grid
-    # `range(-(n÷2)·spacing, step=spacing, length=n)` covers
-    # `[-min_doppler_coverage, +min_doppler_coverage]` at *both* ends:
+    # Single grid: the smallest divisor of samples_per_code whose grid
+    # `range(-(n÷2)·spacing, step=spacing, length=n)` covers ±min_doppler_coverage
+    # at both ends:
     #
-    #   coverage = num_blocks * bin_width                         (bin_width = fs / samples_per_code)
-    #   num_doppler_bins = num_coherently_integrated_code_periods * num_blocks
-    #   spacing = coverage / num_doppler_bins = bin_width / num_coherently_integrated_code_periods
-    #   highest searched value >= +coverage/2 - spacing
+    #   coverage = num_blocks * bin_width                (bin_width = fs / samples_per_code)
+    #   spacing  = coverage / (N_coh * num_blocks) = bin_width / N_coh
+    #   highest searched value >= coverage/2 - spacing >= min_doppler_coverage
+    #   ⇒ num_blocks >= 2*min_doppler_coverage / bin_width + 2/N_coh   (2/N_coh rounded up)
     #
-    # Requiring `+coverage/2 - spacing >= min_doppler_coverage` gives
-    #   num_blocks >= 2*(min_doppler_coverage + spacing) / bin_width
-    #            >= (2*min_doppler_coverage / bin_width) + 2/num_coherently_integrated_code_periods
-    # so we add `2/N_coh` (rounded up) to the naive bin count to guarantee the upper edge.
-    #
-    # When samples_per_code's divisors are sparse, that divisor can be far
-    # larger than the coverage needs; a smaller one covering the range in several
-    # narrow passes is then cheaper (`_doppler_search_layout`).
+    # With sparse divisors that one can be far larger than needed; a smaller one in
+    # several narrow passes is then cheaper (`_doppler_search_layout`).
     sampling_frequency_hz = ustrip(Hz, sampling_frequency)
     bin_width = sampling_frequency_hz / samples_per_code
     min_doppler_coverage_hz = ustrip(Hz, min_doppler_coverage)
@@ -733,12 +638,10 @@ function _plan_acquire(
     num_doppler_passes = layout.num_passes
     doppler_bins_per_pass = layout.bins_per_pass
 
-    # num_bits (paper: N_db): number of full bit periods within the coherent window,
-    # validated for each satellite's bit period. The period is a signal's on every
-    # signal but BeiDou B1I and B3I, whose GEO satellites broadcast D2 bits ten times
-    # shorter than the other satellites' D1; one plan holds one num_bits, so the
-    # satellites it is built for must agree on it. Agreement is checked first, so a
-    # window that only some of the bit periods reject names the mix of PRNs.
+    # num_bits (paper N_db), validated per satellite's bit period: BeiDou B1I/B3I GEO
+    # satellites broadcast D2 bits ten times shorter than D1, and one plan holds one
+    # num_bits, so the PRNs must agree. Agreement is checked first, so a window only
+    # some bit periods reject reports the PRN mix.
     code_periods_per_bit_by_prn = isempty(prns) ? [get_code_periods_per_bit(signal)] :
                                      sort!(unique(get_code_periods_per_bit(signal, prn) for prn in prns))
     if length(code_periods_per_bit_by_prn) > 1
@@ -764,33 +667,28 @@ function _plan_acquire(
 
     block_size = samples_per_code ÷ num_blocks
     double_block_size = 2 * block_size
-    # Inner correlation FFT length: `double_block_size` zero-padded to a size FFTL
-    # transforms fast (see `_inner_fft_size`). Any length >= 2·block_size
-    # preserves the first `block_size` linear-correlation lags, and the IFFT is
-    # normalised by the actual length (see `_build_coherent_tile!`), so the
-    # padding changes neither num_blocks, the Doppler grid, nor the result.
+    # Inner correlation FFT length (`_inner_fft_size`). Any length >= 2·block_size keeps
+    # the first `block_size` linear-correlation lags and the IFFT is normalised by the
+    # actual length (`_build_coherent_tile!`), so padding changes no result.
     fft_size = _inner_fft_size(double_block_size)
     # One pass's FM-DBZP Doppler FFT length (paper C_fd), and the stitched grid.
     pass_fft_bins = num_coherently_integrated_code_periods * num_blocks
     num_doppler_bins = num_doppler_passes * doppler_bins_per_pass
     pass_row_offset = pass_fft_bins ÷ 2 - doppler_bins_per_pass ÷ 2
 
-    # FFT plans (in-place, size fft_size and pass_fft_bins)
     double_block_proto = zeros(ComplexF32, fft_size)
     # `threads = 1`: the transforms are small and `acquire!` already runs one
     # PRN per task — FFTL would otherwise default to `Threads.nthreads()`.
     double_block_fft_plan = plan_fft!(double_block_proto; flags = fft_flag, threads = 1)
     col_proto = zeros(ComplexF32, pass_fft_bins)
 
-    # Precompute conjugated PRN FFTs
     prn_conj_ffts = Dict{Int,Matrix{ComplexF32}}()
     for prn in prns
         _precompute_prn_ffts!(prn_conj_ffts, signal, prn, sampling_frequency,
             samples_per_code, num_blocks, block_size, fft_size, double_block_fft_plan)
     end
 
-    # Doppler grid (fftshift order: bin multiples of the spacing, from
-    # -(n÷2)·spacing) and the centre frequency each pass is downconverted by.
+    # Doppler grid and the centre frequency each pass is downconverted by.
     doppler_bins = _doppler_grid_hz(layout, bin_width, num_coherently_integrated_code_periods) .* Hz
     doppler_pass_offsets_hz = _doppler_pass_offsets_hz(layout, bin_width,
         num_coherently_integrated_code_periods)
@@ -807,33 +705,16 @@ function _plan_acquire(
         for shift in code_doppler_shifts_per_period]
 
     segment_length = num_coherently_integrated_code_periods * samples_per_code
-    # Pre-allocated signal-block FFT cache: holds FFT(signal double-block k) for
-    # every accumulation segment and Doppler pass (16 bytes per signal sample
-    # per pass). Filled once per acquire! call before the PRN loop and read-only
-    # shared across all PRNs — see the field docstring for why all N_nc
-    # segments are cached.
     signal_block_ffts = zeros(ComplexF32, fft_size,
         num_coherently_integrated_code_periods * num_blocks * num_noncoherent_integrations *
         num_doppler_passes)
-    # At N_nc == 1 each cell of the power surface is produced exactly once, so
-    # the result statistics (peak, noise row/column sums) are reduced on the fly
-    # per tile and NO noncoherent power matrix exists at all — see
-    # `_acquire_prn_streamed!`. The multistep path (N_nc > 1) accumulates across
-    # signal segments into one per-claimed-scratch surface (PRN-outer loop).
-    # Derive the secondary-code rotation search size. No-op for signals or
-    # satellites without a secondary code (L = 1) or when the user opts out.
     rotation_search_active = use_secondary_code &&
                              secondary_code_length > 1 &&
                              num_coherently_integrated_code_periods > 1
     num_secondary_rotations = rotation_search_active ? secondary_code_length : 1
 
-    # When the rotation search is active, expand the cp axis of the noncoherent
-    # buffers by `num_secondary_rotations` so each rotation hypothesis writes to
-    # its own column slice instead of being collapsed by a cell-wise max. The
-    # expanded buffer has the same total cell count as the LongL5I baseline
-    # (num_doppler_bins × samples_per_code × num_rotations), recovering LongL5I-
-    # equivalent CFAR statistics. Result extraction decodes peak col back into
-    # `(cp_within, rotation_idx)`.
+    # One column slice per rotation (see the `num_code_phase_bins` field): the same
+    # cell count as the LongL5I baseline, so the CFAR statistics match it.
     num_code_phase_bins = rotation_search_active ?
         samples_per_code * num_secondary_rotations : samples_per_code
 
@@ -841,9 +722,8 @@ function _plan_acquire(
     fftshift_perm = [mod(r - 1 + pass_fft_bins ÷ 2, pass_fft_bins) + 1 for r in 1:pass_fft_bins]
     result_buffers = Union{Nothing,Matrix{Float32}}[nothing for _ in prns]
 
-    # Every search other than the simple path (num_bits == 1,
-    # bit_edge_search_steps == 1, no rotation search) is a sign search, run per
-    # tile by `_sign_search_tile_power!`.
+    # All but the simple path (num_bits == 1, bit_edge_search_steps == 1, no rotation
+    # search) is a sign search, run per tile by `_sign_search_tile_power!`.
     sign_search_path_active = num_bits > 1 || bit_edge_search_steps > 1 ||
                               rotation_search_active
     sign_layout = SignSearchLayout(num_bits, num_coherently_integrated_code_periods,
@@ -857,41 +737,16 @@ function _plan_acquire(
     # Segment tiles for the alignments the kernel combines by Gray code.
     num_segment_tiles = _num_segment_tiles(sign_layout)
 
-    # Streaming-reduction state exists only on the sequential (N_nc == 1) path;
-    # the multistep path reduces from the per-scratch accumulator surface.
+    # Per-path buffer sizes; see the `AcquisitionScratch` field comments.
     row_sums_len = sequential_prn_mode ? num_doppler_bins : 0
-    # Multistep accumulator: one power surface per scratch slot — the PRN-outer
-    # multistep loop carries one PRN through all accumulation steps per slot, so
-    # `min(nthreads, num_cores, num_prns)` surfaces bound the footprint instead
-    # of one per PRN. 0×0 at N_nc == 1 (streamed, no surface).
     accumulator_rows = sequential_prn_mode ? 0 : num_doppler_bins
     accumulator_cols = sequential_prn_mode ? 0 : num_code_phase_bins
-    # Column sums are consumed by multistep extraction (`est_signal_noise_power`
-    # always fills them) and by the GlobalMean estimator on the streamed path.
-    # At N_nc == 1 with the default OppositeRow estimator nothing reads them,
-    # so the (num_code_phase_bins-long) buffer is dropped entirely.
     col_sums_len = (!sequential_prn_mode || noise_estimator isa GlobalMeanNoiseEstimator) ?
         num_code_phase_bins : 0
-
-    # The multistep path folds code-drift correction into the per-column
-    # destination scatter; shifts are pre-filled once per accumulation step.
-    # The sequential path never drifts (step 0 has zero drift by definition).
     code_drift_shifts_len = sequential_prn_mode ? 0 : doppler_bins_per_pass
 
-    # Per-thread scratch pool. Sized to the most chunks the PRN loop ever runs at
-    # once — `min(nthreads, num_cores, num_prns)` (the loop never spawns more
-    # chunks than PRNs) — rather than `maxthreadid()`: a chunk claims a free slot
-    # per PRN (see `_claim_scratch!`) instead of indexing by `threadid()`, so the
-    # footprint is hard-capped at this many scratches no matter how `acquire!` is
-    # scheduled (Issue #60). The pipeline is tiled, so
-    # at N_nc == 1 each scratch's largest member is the (num_doppler_bins ×
-    # block_size) tile — nothing in the pool scales with `samples_per_code`
-    # (the L1C-P/16 MHz scratch that used to weigh ~296 MiB is now ~1.5 MiB).
-    # At N_nc > 1 each slot additionally carries ONE accumulation surface (see
-    # `noncoherent_accumulator`), bounding the multistep footprint by the
-    # concurrency instead of the PRN count. All slots are built up front (the
-    # size is known here), so the plan's construction footprint is its
-    # steady-state footprint — no first-`acquire!` spike.
+    # Sized to the most chunks the PRN loop runs at once (never more than PRNs);
+    # see the `thread_scratch` field.
     nthreads = _num_prn_workers(length(prns))
     thread_scratch = map(1:nthreads) do _
         tile = zeros(ComplexF32, pass_fft_bins, block_size)
@@ -899,10 +754,9 @@ function _plan_acquire(
         AcquisitionScratch(
             plan_bfft!(double_block_proto; flags = fft_flag, threads = 1),
             plan_fft!(col_proto; flags = fft_flag, threads = 1),
-            # The full plan keeps two tile-sized work arrays per slot (~2.5× the
-            # tile). `FFTL.plan_pass` needs ~0.5× the tile but measured ~4%
-            # slower end-to-end (up to ~19% on long coherent integrations), so
-            # speed wins here.
+            # Two tile-sized work arrays per slot (~2.5× the tile). `FFTL.plan_pass`
+            # needs ~0.5× the tile but measured ~4% slower end-to-end (up to ~19% on
+            # long coherent integrations).
             plan_fft!(tile_t, 2; flags = fft_flag, threads = 1),
             zeros(ComplexF32, fft_size),
             zeros(ComplexF32, fft_size),
@@ -927,26 +781,21 @@ function _plan_acquire(
     scratch_free = collect(1:nthreads)
     scratch_lock = Threads.SpinLock()
 
-    # Single downconversion staging buffer — filled once per accumulation step
-    # before the per-PRN parallel loop, so one instance serves every thread.
     downconverted_samples = zeros(ComplexF32, segment_length)
 
     prns_vec = collect(Int, prns)
 
-    # Pre-allocate concrete-typed results buffer to avoid boxing allocations in acquire!
     dummy_result = AcquisitionResults(
         signal, 0, convert(typeof(1.0Hz), sampling_frequency), 0.0Hz, 0.0, nothing, 0.0dBHz,
         0f0, 0f0, 0, nothing, doppler_bins, num_blocks, block_size, num_secondary_rotations,
         nothing)
     acq_results_buf = Vector{typeof(dummy_result)}(undef, length(prns))
 
-    # Pre-compute the ±1 sign-pattern matrix once per PRN. Patterns that don't
-    # depend on PRN (no rotation, or shared secondary code) still get a per-PRN
-    # entry — the underlying matrix object is shared to avoid duplicate storage.
+    # ±1 sign patterns per PRN; PRN-independent ones (no rotation, or a shared
+    # secondary code) are built once and aliased under every key.
     sign_patterns_by_prn = Dict{Int,Matrix{Float32}}()
     if sign_search_path_active
         secondary_code_obj = use_secondary_code ? get_secondary_code(signal) : nothing
-        # When patterns are PRN-independent, build once and alias under every key.
         prn_independent = !rotation_search_active ||
                           !(secondary_code_obj isa GNSSSignals.PerPRNSecondaryCode)
         if prn_independent
@@ -1016,30 +865,24 @@ function _plan_acquire(
 end
 
 # Compile the plan-dependent part of the search now, so the first `acquire!` does
-# not pay it after the samples have started flowing. The search is specialised on
-# the plan's type, which carries the FFT plan types, and FFTL compiles its kernels
-# per transform shape, so a plan shape the package image does not cover would
-# otherwise compile ~1–2 s on its first scan.
+# not pay it once samples are flowing. The search specialises on the plan type
+# (which carries the FFT plan types) and FFTL compiles per transform shape, so an
+# uncovered plan shape would otherwise compile ~1–2 s on its first scan.
 #
-# Only what is fully determined by the plan is compiled: the signal-block FFT
-# precompute (it reads the plan's own downconverted `ComplexF32` buffer), the
-# per-PRN tile kernels and the interpolation recompute. Nothing here depends on
-# the caller's sample or PRN container types, so nothing is guessed. That is
-# ~75–80% of the compile time; the rest (downconversion, the PRN loop and
-# result extraction, ~0.4 s per sample type) compiles on the first call — or in
-# the caller's own precompile workload (see the guide, "Avoiding first-call
-# latency"). `precompile` compiles without running anything; for a plan type
-# compiled before, it is a cache lookup.
+# Only what the plan fully determines is compiled, so nothing is guessed: the
+# signal-block FFT precompute (on the plan's own `ComplexF32` buffer), the per-PRN
+# tile kernels and the interpolation recompute — ~75–80% of the compile time. The
+# rest (downconversion, PRN loop, result extraction; ~0.4 s per sample type)
+# compiles on the first call or in the caller's precompile workload (guide:
+# "Avoiding first-call latency"). For a plan type compiled before, `precompile` is
+# a cache lookup.
 #
-# Skipped while a package image is being generated: a precompile workload runs
-# `acquire!`, which compiles all of this anyway.
+# Skipped while generating a package image, whose workload runs `acquire!` anyway.
 #
-# Returns whether every `precompile` call found its method (`nothing` when
-# skipped). `precompile` does not throw on a signature that no longer matches —
-# it returns `false` — so the test suite pins this to `true`.
-#
-# `_PRECOMPILE_SEARCH[]` exists for the test suite only, which builds dozens of
-# plan shapes it acquires with once or never. It is not an API.
+# Returns whether every `precompile` found its method (`nothing` when skipped).
+# `precompile` returns `false` rather than throwing on a stale signature, so the
+# test suite pins this to `true`. `_PRECOMPILE_SEARCH[]` exists only for the test
+# suite (dozens of plan shapes acquired once or never); it is not an API.
 const _PRECOMPILE_SEARCH = Ref(true)
 
 function _precompile_search(plan::AcquisitionPlan)
@@ -1070,25 +913,17 @@ function _precompile_search(plan::AcquisitionPlan)
     return ok
 end
 
-# Turn a requested `max_blocking_time` into `plan.preempt_block_stride` — the
-# number of FM-DBZP code blocks the per-PRN kernels may run between `yield()`s.
+# Turn `max_blocking_time` into `plan.preempt_block_stride`, the number of code
+# blocks the per-PRN kernels may run between `yield()`s.
 #
-# The conversion has to be measured rather than derived: one block iteration is
-# `num_coh*num_blocks` double-block IFFTs plus a `block_size`-column reduction,
-# so its wall time depends on the sampling rate, the Doppler grid, the search
-# path AND the machine. So time a real PRN pass here — the same kernel
-# `acquire!` will run, on the plan's own (still zeroed) buffers — and divide by
-# `num_blocks`. `min` over a few passes; a pass costs one PRN's work, which is
-# nothing next to the FFT planning this function has already done.
-#
-# What is being estimated is the CPU work between two yields, so `min` over
-# several passes is the right statistic: it is the least perturbed by whatever
-# else the machine is doing while `plan_acquire` runs. It is still an estimate —
-# in practice the derived stride moves by up to ~50% between runs on a busy
-# machine — so treat `max_blocking_time` as a target, not a guarantee, and
-# verify against a real tracking loop if the deadline is hard. Erring high
-# (measuring the pass as slower than it is) shortens the stride: a tighter bound
-# and slightly less throughput, never a missed deadline.
+# A block (`num_coh*num_blocks` double-block IFFTs plus a `block_size`-column
+# reduction) takes a time that depends on sampling rate, Doppler grid, search path
+# and machine, so it is measured: time the real per-PRN kernel on the plan's zeroed
+# buffers and divide by the blocks timed. `min` over a few passes is the estimate
+# of CPU work least perturbed by other load, yet the stride still moves by up to
+# ~50% between runs on a busy machine: `max_blocking_time` is a target, not a
+# guarantee; verify against a real tracking loop if the deadline is hard. Erring
+# high (pass measured slower than it is) only shortens the stride.
 function _calibrate_preempt_stride!(plan::AcquisitionPlan, max_blocking_time)
     max_blocking_time === nothing && return plan
     max_blocking_time isa Unitful.Time || throw(ArgumentError(
@@ -1103,20 +938,16 @@ function _calibrate_preempt_stride!(plan::AcquisitionPlan, max_blocking_time)
     blocks_timed = plan.num_noncoherent_integrations == 1 ?
         plan.num_blocks * plan.num_doppler_passes : plan.num_blocks
     block_ns = _time_prn_pass_ns(plan) / blocks_timed
-    # Clamp before narrowing to Int so neither a sub-nanosecond block time nor an
-    # absurdly large budget can overflow the conversion. The bounds are the ones
-    # the kernels actually offer: one block is the finest granularity, so a
-    # budget below that simply gets the tightest bound available; and a budget of
-    # a whole PRN pass or more needs no in-PRN yield at all, because the
-    # between-PRN yield already covers that boundary.
+    # Clamp before narrowing to Int, so no block time or budget can overflow. One
+    # block is the finest granularity; a budget of a whole PRN pass or more needs no
+    # in-PRN yield, since the between-PRN yield covers it.
     stride = clamp(budget_ns / block_ns, 1.0, Float64(plan.num_blocks * plan.num_doppler_passes))
     plan.preempt_block_stride[] = floor(Int, stride)
     return plan
 end
 
-# Wall time of one PRN pass over the plan's zeroed buffers, in nanoseconds.
-# Runs whichever per-PRN kernel `acquire!` would run for this plan, so the
-# measurement tracks the configured search path.
+# Wall time in ns of one PRN pass over the plan's zeroed buffers, using the
+# per-PRN kernel `acquire!` would run for this plan.
 function _time_prn_pass_ns(plan::AcquisitionPlan)
     scratch = _default_scratch(plan)
     prn = first(plan.prns)

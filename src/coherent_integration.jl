@@ -1,19 +1,14 @@
-# src/coherent_integration.jl
-
 """
     _precompute_signal_block_ffts!(signal_block_ffts, signal_f32, samples_per_code, num_blocks, block_size, num_coherently_integrated_code_periods, double_block_buf, fft_plan, code_doppler_shift_per_period=0.0, code_doppler_phasors=nothing)
 
-Precompute the FFT of every signal double-block once per `acquire!` call.
-Each column `global_block_idx + 1` of `signal_block_ffts` (size
-`(double_block_size, num_coh*num_blocks)`) holds the FFT of the
-`global_block_idx`-th double-block of `signal_f32`. Hoisting this out of the
-PRN loop avoids redoing the same FFT for each of the (typically 32) PRNs.
-When `code_doppler_shift_per_period` is nonzero, period `p` is delayed by
-`p * code_doppler_shift_per_period` samples with a fractional-delay phase ramp.
-This compensates the pass centre's code advance while retaining the original
-sample grid and PRN FFTs. Production calls use the plan's cached phase factors
-so only complex multiplication is needed at runtime. Drift within one code
-period remains uncompensated.
+FFT every signal double-block once per `acquire!` call, shared by all PRNs: column
+`global_block_idx + 1` of `signal_block_ffts` (`(double_block_size, num_coh*num_blocks)`)
+holds the FFT of the `global_block_idx`-th double-block of `signal_f32`.
+
+A nonzero `code_doppler_shift_per_period` delays period `p` by
+`p * code_doppler_shift_per_period` samples with a fractional-delay phase ramp
+(`code_doppler_phasors`, cached in the plan), compensating the pass centre's code
+advance on the same sample grid and PRN FFTs. Drift within a code period remains.
 """
 function _precompute_signal_block_ffts!(
     signal_block_ffts::AbstractMatrix{ComplexF32},  # (double_block_size, num_coh * num_blocks) — may be one segment slice of the plan's all-segment cache
@@ -28,19 +23,15 @@ function _precompute_signal_block_ffts!(
     code_doppler_phasors::Union{Nothing,Matrix{ComplexF32}} = nothing,
 )
     double_block_size = 2 * block_size
-    # The inner FFT is run at `fft_size` (>= double_block_size) — the padded,
-    # fast length chosen in `plan_acquire` (`_inner_fft_size`). The output cache defines it; the
-    # buffer and FFT plan match it. The pad tail [double_block_size+1 : fft_size]
-    # carries only zeros, so the first `block_size` correlation lags recovered in
-    # `_build_coherent_tile!` are unchanged (linear-corr length 2·bs-1 <= fft_size).
+    # `fft_size` >= double_block_size is the padded fast length (`_inner_fft_size`).
+    # The zero pad leaves the first `block_size` correlation lags unchanged.
     fft_size = size(signal_block_ffts, 1)
     segment_length = num_coherently_integrated_code_periods * samples_per_code
     length(signal_f32) >= segment_length || throw(ArgumentError(
         "signal_f32 length $(length(signal_f32)) < num_coherently_integrated_code_periods*samples_per_code = $segment_length"))
 
     @inbounds for global_block_idx in 0:num_coherently_integrated_code_periods*num_blocks-1
-        # Clear the pad tail — the previous iteration's in-place FFT overwrote it.
-        # No-op when fft_size == double_block_size (unpadded / smooth size).
+        # The previous in-place FFT overwrote the pad tail.
         for i in double_block_size+1:fft_size
             double_block_buf[i] = zero(ComplexF32)
         end
@@ -50,17 +41,14 @@ function _precompute_signal_block_ffts!(
             copyto!(double_block_buf, 1,             signal_f32, block_start, block_size)
             copyto!(double_block_buf, block_size+1,  signal_f32, next_start,  block_size)
         else
-            # last double-block of segment wraps to the start
+            # The last double-block wraps to the segment start.
             remaining = segment_length - (next_start - 1)
             copyto!(double_block_buf, 1,                       signal_f32, block_start, block_size)
             copyto!(double_block_buf, block_size+1,            signal_f32, next_start,  remaining)
             copyto!(double_block_buf, block_size+remaining+1,  signal_f32, 1,           block_size - remaining)
         end
         mul!(double_block_buf, fft_plan, double_block_buf)
-        # Delay period p by p * delta samples to remove the pass centre's
-        # code advance. Use signed FFT frequencies for a fractional delay;
-        # padding is left in place and only the retained linear-correlation
-        # lags are consumed. The zero-delay path is exactly the original FFT.
+        # Fractional delay over signed FFT frequencies.
         delay = (global_block_idx ÷ num_blocks) * code_doppler_shift_per_period
         if !iszero(delay) && code_doppler_phasors !== nothing
             period = global_block_idx ÷ num_blocks
@@ -93,13 +81,10 @@ end
 """
     _build_coherent_integration_matrix!(coherent_integration_matrix, signal_block_ffts, prn_conj_fft_matrix, samples_per_code, num_blocks, block_size, num_coherently_integrated_code_periods, corr_buf, bfft_plan)
 
-Fill `coherent_integration_matrix` (size `(num_coherently_integrated_code_periods*num_blocks, samples_per_code)`) with double-block correlation results, given precomputed signal-block FFTs.
-
-Reference/test form of the per-PRN build: the production pipeline builds and
-consumes one column-block tile at a time via [`_build_coherent_tile!`](@ref)
-instead of materialising this matrix. Signal FFTs do not depend on PRN, so they
-are computed once per `acquire!` call by [`_precompute_signal_block_ffts!`](@ref)
-and reused across all PRNs.
+Fill `coherent_integration_matrix` (`(num_coherently_integrated_code_periods*num_blocks,
+samples_per_code)`) with double-block correlations of the precomputed signal-block FFTs
+([`_precompute_signal_block_ffts!`](@ref)). Test reference: production builds one
+column-block tile at a time ([`_build_coherent_tile!`](@ref)).
 
 ## Structure
 
@@ -110,10 +95,9 @@ signal double-block `k` with PRN sub-block `(k + r) mod num_blocks`:
     coherent_integration_matrix[p*num_blocks + k + 1, r*block_size+1 : (r+1)*block_size] =
         IFFT( signal_block_ffts[:, p*num_blocks+k+1] * conj(FFT(prn_sub_block_{(k+r) mod num_blocks})) )[1:block_size]
 
-This ensures that for the true code delay `tau_samples = k_true*block_size + fine`:
-- Every signal block `k` has exactly one column block `r = (num_blocks - k_true) mod num_blocks` where
-  the correlation peaks at lag `fine` with full block_size amplitude.
-- All num_blocks rows within each code period contribute coherently → full samples_per_code-chip correlation gain.
+For the true delay `tau_samples = k_true*block_size + fine`, every signal block peaks at
+lag `fine` with full amplitude in column block `r = (num_blocks - k_true) mod num_blocks`,
+so all `num_blocks` rows of a code period add coherently to the full-code gain.
 
 ## Delay recovery
 
@@ -133,10 +117,6 @@ function _build_coherent_integration_matrix!(
     corr_buf::Vector{ComplexF32},
     bfft_plan,
 )
-    # Reference/test entry point: materialises the full matrix by looping the
-    # tiled builder over every column block. The production pipeline never
-    # calls this — it builds one (num_doppler_bins, block_size) tile at a time
-    # via `_build_coherent_tile!` and reduces it immediately.
     for col_block_idx in 0:num_blocks-1
         col_start = col_block_idx * block_size + 1
         tile = view(coherent_integration_matrix, :, col_start:col_start + block_size - 1)
@@ -152,21 +132,15 @@ end
                           num_blocks, block_size, num_coherently_integrated_code_periods,
                           corr_buf, bfft_plan)
 
-Fill `tile` (size `(num_coh*num_blocks, block_size)`) with column block
-`col_block_idx` (0-based) of the coherent integration matrix — i.e. columns
-`col_block_idx*block_size+1 .. (col_block_idx+1)*block_size` of the full
-surface. Row `global_block_idx + 1` holds the first `block_size` lags of the
-correlation of signal double-block `global_block_idx` with PRN sub-block
-`(block_idx + col_block_idx) mod num_blocks` (see
-[`_build_coherent_integration_matrix!`](@ref) for the full structure and delay
-recovery).
+Fill `tile` (`(num_coh*num_blocks, block_size)`) with column block `col_block_idx`
+(0-based) of the coherent integration matrix: row `global_block_idx + 1` holds the
+first `block_size` lags of signal double-block `global_block_idx` correlated with PRN
+sub-block `(block_idx + col_block_idx) mod num_blocks` (see
+[`_build_coherent_integration_matrix!`](@ref) for structure and delay recovery).
 
-This is the unit of work of the tiled pipeline: every downstream consumer
-(column FFT, sign search, rotation search) is column-oriented, so the full
-`(num_doppler_bins, samples_per_code)` matrix never needs to exist — each tile
-is built, reduced, and overwritten by the next one. The tile is `num_blocks`×
-smaller than the full matrix and typically L2-cache resident, which also spares
-the column FFTs a round-trip through DRAM.
+The unit of work of the tiled pipeline: every consumer is column-oriented, so each tile
+is built, reduced and overwritten. It is `num_blocks`× smaller than the full matrix and
+typically L2-resident, sparing the column FFTs a DRAM round-trip.
 """
 function _build_coherent_tile!(
     tile::AbstractMatrix{ComplexF32},         # (num_coh*num_blocks, block_size)
@@ -179,24 +153,18 @@ function _build_coherent_tile!(
     corr_buf::Vector{ComplexF32},
     bfft_plan,
 )
-    # Normalise by the ACTUAL inverse-FFT length. corr_buf may be zero-padded to
-    # the fast `fft_size` >= 2*block_size chosen in `plan_acquire`; dividing
-    # by that length recovers correlation values identical to the unpadded case
-    # (the standard IFFT 1/N and the N summed terms cancel to the true lag).
+    # Normalise by the padded IFFT length, which gives the unpadded correlation values.
     inv_fft_size = 1f0 / length(corr_buf)
 
-    # No fill!: every cell of `tile` is written exactly once — the row loops
-    # cover all `num_coh × num_blocks` rows and each IFFT fills a whole row.
+    # No fill!: every cell of `tile` is written exactly once.
     for code_period_idx in 0:num_coherently_integrated_code_periods-1
         for block_idx in 0:num_blocks-1
             global_block_idx = code_period_idx * num_blocks + block_idx   # 0-based
             sig_fft_col = view(signal_block_ffts, :, global_block_idx + 1)
             prn_block = mod(block_idx + col_block_idx, num_blocks)
 
-            # Multiply precomputed signal FFT with the conjugated PRN FFT.
             corr_buf .= sig_fft_col .* view(prn_conj_fft_matrix, :, prn_block + 1)
 
-            # Inverse FFT (unnormalised), normalise, keep first block_size lags.
             mul!(corr_buf, bfft_plan, corr_buf)
             row = global_block_idx + 1
             tile[row, 1:block_size] .= view(corr_buf, 1:block_size) .* inv_fft_size
@@ -208,16 +176,10 @@ end
 """
     _build_coherent_tile_t!(tile_t, signal_block_ffts, prn_conj_fft_matrix, col_block_idx, num_blocks, block_size, num_coherently_integrated_code_periods, corr_buf, bfft_plan)
 
-[`_build_coherent_tile!`](@ref) in the TRANSPOSED layout: `tile_t` is
-`(block_size, num_doppler_bins)`, column `m` holding coherent-integration row
-`m` (double block `m - 1`) for the tile's `block_size` code phases. Each
-double-block IFFT result is written as a contiguous column instead of a
-strided row.
-
-The simple path follows this with one Doppler FFT along dim 2
-([`_build_doppler_tile_t!`](@ref)); the secondary-code rotation search first
-sign-modulates the Doppler axis once per pattern (see
-[`_sign_search_tile_power!`](@ref)).
+[`_build_coherent_tile!`](@ref) transposed: `tile_t` is `(block_size, num_doppler_bins)`,
+column `m` holding double block `m - 1`, so each IFFT result is a contiguous write. The
+simple path follows with a Doppler FFT along dim 2 ([`_build_doppler_tile_t!`](@ref)); the
+sign search first sign-modulates the Doppler axis ([`_sign_search_tile_power!`](@ref)).
 """
 function _build_coherent_tile_t!(
     tile_t::AbstractMatrix{ComplexF32},       # (block_size, num_coh*num_blocks)
@@ -250,15 +212,11 @@ end
 """
     _build_doppler_tile_t!(tile_t, signal_block_ffts, prn_conj_fft_matrix, col_block_idx, num_blocks, block_size, num_coherently_integrated_code_periods, corr_buf, bfft_plan, doppler_fft_plan)
 
-Simple-path (pilot / sub-bit) tile: [`_build_coherent_tile_t!`](@ref) followed
-by the Doppler FFT along dim 2, so column `r` of `tile_t` holds raw
-(un-fftshifted) Doppler bin `r` for the tile's `block_size` code phases.
-
-The Doppler FFT runs one FFT per code phase, batched over contiguous
-`block_size`-long vectors, which vectorises across the code-phase axis. With
-FFTL this is faster than both the batched dim-1 FFT and the per-column FFTs of
-the `(num_doppler_bins, block_size)` layout at every tile shape, so no
-batched/per-column crossover is needed.
+Simple-path tile: [`_build_coherent_tile_t!`](@ref) then the Doppler FFT along dim 2,
+so column `r` of `tile_t` holds raw Doppler bin `r`. Batched over contiguous
+`block_size`-long vectors it vectorises across code phases; with FFTL this beats both a
+batched dim-1 FFT and per-column FFTs of the `(num_doppler_bins, block_size)` layout at
+every tile shape.
 """
 function _build_doppler_tile_t!(
     tile_t::AbstractMatrix{ComplexF32},       # (block_size, num_coh*num_blocks)
@@ -284,15 +242,13 @@ end
 @inline _raw_doppler_bin(dst::Int, shift::Int, front::Int) =
     dst <= shift ? dst + front : dst - shift
 
-# Power of one Doppler-domain tile cell: a complex FFT output (`abs2`) or a cell
-# that already holds power (the max-reduced rotation-search tile).
+# Power of a Doppler-domain tile cell: complex (`abs2`) or already power.
 @inline _cell_power(x::ComplexF32) = abs2(x)
 @inline _cell_power(x::Float32) = x
 
-# Fixed phase factors are signal-independent. Cache only the nonnegative FFT
-# frequencies; negative frequencies use their conjugates. Period zero and
-# zero-shift passes need no storage. A column is shared by every block within
-# its code period and by every noncoherent step and acquire! call.
+# Signal-independent code-Doppler phase factors, one column per code period ≥ 1,
+# shared by its blocks, every non-coherent step and `acquire!` call. Only nonnegative
+# FFT frequencies are stored; negative ones use the conjugates.
 function _code_doppler_phasors(fft_size::Int, num_periods::Int, shift::Float64)
     (iszero(shift) || num_periods <= 1) && return nothing
     phasors = Matrix{ComplexF32}(undef, fft_size ÷ 2 + 1, num_periods - 1)
