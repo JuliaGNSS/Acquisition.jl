@@ -23,6 +23,16 @@ const SUITE = BenchmarkGroup()
 
 const l1ca = GNSSSignals.GPSL1CA()
 
+# The PR benchmark job runs this file against the base commit too. Master (3.1.0)
+# predates the spelled-out names, so pick each keyword and field by the API present;
+# drop this once master has them.
+const _renamed_api = hasfield(AcquisitionPlan, :prns)
+_noncoherent_kw(n) =
+    _renamed_api ? (; num_noncoherent_integrations = n) : (; num_noncoherent_accumulations = n)
+const _if_kw = _renamed_api ? (; intermediate_frequency = 0.0Hz) : (; interm_freq = 0.0Hz)
+_plan_prns(plan) = _renamed_api ? plan.prns : plan.avail_prns
+_num_doppler_passes(plan) = _renamed_api ? plan.num_doppler_passes : 1
+
 # ============================================================================
 # Helpers
 # ============================================================================
@@ -36,7 +46,7 @@ function _make_plan(fs, num_coh_ms; prns = 1:32, num_noncoherent_integrations = 
     plan_acquire(l1ca, fs, collect(prns);
         min_doppler_coverage = 10_000Hz,
         num_coherently_integrated_code_periods = num_coh_ms,
-        num_noncoherent_integrations = num_noncoherent_integrations)
+        _noncoherent_kw(num_noncoherent_integrations)...)
 end
 
 """
@@ -52,7 +62,7 @@ function _make_samples(plan, num_noncoherent_integrations)
     ComplexF32.(randn(ComplexF64, _signal_length(plan, num_noncoherent_integrations)))
 end
 
-_acquire!(plan, samples, prns) = acquire!(plan, samples, collect(prns); intermediate_frequency = 0.0Hz)
+_acquire!(plan, samples, prns) = acquire!(plan, samples, collect(prns); _if_kw...)
 
 # ============================================================================
 # Acquire — varying sampling frequency, integration length, and PRN count
@@ -73,7 +83,7 @@ for (fs, fs_label) in [(2.048e6Hz, "2.048MHz"), (5.0e6Hz, "5MHz")]
             if fs == 2.048e6Hz && N_ms == 20 && num_prns == 1
                 # Keep this subset-search workload intact and expose the
                 # planner's choices alongside the CI timing comparison.
-                @info "20 ms subset-search plan" planned_prns = length(plan.prns) searched_prns = num_prns workers = length(plan.thread_scratch) blocks = plan.num_blocks passes = plan.num_doppler_passes
+                @info "20 ms subset-search plan" planned_prns = length(_plan_prns(plan)) searched_prns = num_prns workers = length(plan.thread_scratch) blocks = plan.num_blocks passes = _num_doppler_passes(plan)
             end
 
             SUITE["Acquire"][fs_label]["$(N_ms)ms"]["$(num_prns)prns"] =
@@ -126,7 +136,7 @@ for N_be in [1, 2, 5, 10]
         min_doppler_coverage = 10_000Hz,
         num_coherently_integrated_code_periods = 20,
         bit_edge_search_steps = N_be,
-        num_noncoherent_integrations = 1)
+        _noncoherent_kw(1)...)
     samples = _make_samples(plan, 1)
 
     SUITE["BitEdgeSearch"]["N_be=$(N_be)"] =
@@ -194,7 +204,7 @@ for (sys_ctor, fs, label) in signal_cases
         min_doppler_coverage = bench_min_doppler)
     samples = _make_samples(plan, 1)
     SUITE["AcquireSignals"][label] =
-        @benchmarkable acquire!($plan, $samples, $bench_prns; intermediate_frequency = 0.0Hz)
+        @benchmarkable acquire!($plan, $samples, $bench_prns; _if_kw...)
 end
 
 # Multistep simple path — exercises the fused FFT+|x|²+code-drift+fftshift
@@ -209,14 +219,14 @@ let
     sig_obj = GNSSSignals.GPSL1CA()
     plan = plan_acquire(sig_obj, fs, bench_prns;
         min_doppler_coverage = bench_min_doppler,
-        num_noncoherent_integrations = N_nc)
+        _noncoherent_kw(N_nc)...)
     samples = _make_samples(plan, N_nc)
     SUITE["AcquireSignals"][label] =
-        @benchmarkable acquire!($plan, $samples, $bench_prns; intermediate_frequency = 0.0Hz)
+        @benchmarkable acquire!($plan, $samples, $bench_prns; _if_kw...)
     SUITE["PlanAcquire"][label] =
         @benchmarkable plan_acquire($sig_obj, $fs, $bench_prns;
             min_doppler_coverage = $bench_min_doppler,
-            num_noncoherent_integrations = $N_nc)
+            _noncoherent_kw($N_nc)...)
 end
 
 # Secondary-code rotation search path — exercises
@@ -236,7 +246,7 @@ let
         num_coherently_integrated_code_periods = N_coh)
     samples = _make_samples(plan, 1)
     SUITE["AcquireSignals"][label] =
-        @benchmarkable acquire!($plan, $samples, $bench_prns; intermediate_frequency = 0.0Hz)
+        @benchmarkable acquire!($plan, $samples, $bench_prns; _if_kw...)
     SUITE["PlanAcquire"][label] =
         @benchmarkable plan_acquire($sig_obj, $fs, $bench_prns;
             min_doppler_coverage = $bench_min_doppler,
@@ -276,5 +286,5 @@ for num_prns in (1, 32)
         num_coherently_integrated_code_periods = 20)
     samples = _make_samples(plan, 1)
     SUITE["CodeDoppler"]["L5I_10.24MHz_20ms_15kHz_$(num_prns)prns"] =
-        @benchmarkable acquire!($plan, $samples, $prns; intermediate_frequency = 0.0Hz)
+        @benchmarkable acquire!($plan, $samples, $prns; _if_kw...)
 end
