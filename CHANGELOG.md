@@ -1,5 +1,112 @@
 # Changelog
 
+# [4.0.0](https://github.com/JuliaGNSS/Acquisition.jl/compare/v3.1.0...v4.0.0) (2026-11-29)
+
+
+* feat!: build on GNSSSignals 5 ([d4be31f](https://github.com/JuliaGNSS/Acquisition.jl/commit/d4be31fd4471a4d3ff68644d250be010446df4e4))
+* fix!: count a BeiDou GEO satellite's bits on its D2 rate ([9098b46](https://github.com/JuliaGNSS/Acquisition.jl/commit/9098b462ecd077e885c7371ef9033e13a089f251))
+* refactor!: call the GNSS signal a signal, and the samples samples ([4cfbfc4](https://github.com/JuliaGNSS/Acquisition.jl/commit/4cfbfc403864ada7ef3d1efef5112f3d86ed6f8b))
+* refactor!: call the non-coherent count num_noncoherent_integrations throughout ([5f93134](https://github.com/JuliaGNSS/Acquisition.jl/commit/5f931349c8ac1d24699a73a65afcab224b0b43b8))
+* refactor!: call the searched Doppler grid doppler_bins ([df79538](https://github.com/JuliaGNSS/Acquisition.jl/commit/df7953874c96ec1324cf467c582773311d234801))
+* refactor!: call the sign transitions the search spans bits ([b3c2a20](https://github.com/JuliaGNSS/Acquisition.jl/commit/b3c2a20bc207a23f803db5a60fd37d1bfe5d8ef9))
+* refactor!: drop the SDR clock plans and the sampling-rate recommender ([388494e](https://github.com/JuliaGNSS/Acquisition.jl/commit/388494e0a7fa06ff46db6ba7f82c08f1540db88b))
+* refactor!: export only the names a caller writes ([bab16ea](https://github.com/JuliaGNSS/Acquisition.jl/commit/bab16eaed93b64c52756755ca182200bcb1190bb))
+* refactor!: name generate_test_signal's carrier keywords after the carrier ([dc82b32](https://github.com/JuliaGNSS/Acquisition.jl/commit/dc82b32d366fe286d238161add036bd668fecfeb))
+* refactor!: spell out the plan's remaining abbreviated names ([d42df14](https://github.com/JuliaGNSS/Acquisition.jl/commit/d42df14b8589dba3edbb74ccc1dbe3542e5887d6))
+* refactor!: spell out the sampling and intermediate frequencies ([480db9e](https://github.com/JuliaGNSS/Acquisition.jl/commit/480db9ef5ee1e21f789605cffc633498ce11ca94))
+* refactor!: spell the C/N₀ field cn0, in dBHz ([a9086d3](https://github.com/JuliaGNSS/Acquisition.jl/commit/a9086d3a1f99a2d496a987e625649b80778db8c7))
+
+
+### Bug Fixes
+
+* count a bit's code periods from GNSSSignals ([6bb68cf](https://github.com/JuliaGNSS/Acquisition.jl/commit/6bb68cf0c29f2232658c4694f701287b4700b5c2))
+* search a BeiDou GEO satellite without the NH20 code ([fcccbf6](https://github.com/JuliaGNSS/Acquisition.jl/commit/fcccbf6226c3f0a4d9c41279ce446621d675eb3f))
+
+
+### Features
+
+* build an AcquisitionResults by keyword ([529fe82](https://github.com/JuliaGNSS/Acquisition.jl/commit/529fe8296e3d33124bbcd6ecb3079953f0d6a541))
+
+
+### BREAKING CHANGES
+
+* AcquisitionPlan's fields avail_prns, samples_per_code_eff
+and sig_buf are renamed prns, num_code_phase_bins and downconverted_samples;
+read plan.prns.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* the keyword interm_freq of acquire!, acquire,
+acquire_stream! and acquire_stream is renamed intermediate_frequency, and
+plan_acquire's tuning_interm_freq is renamed
+tuning_intermediate_frequency. AcquisitionPlan's field sampling_freq is
+renamed sampling_frequency. Acquisition.generate_test_signal's keywords
+and returned fields sampling_freq and interm_freq are renamed
+sampling_frequency and intermediate_frequency. The positional arguments
+keep their order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* AcquisitionResults' field CN0 is renamed cn0 and holds a
+dBHz level instead of a Float64; read result.cn0, compare it with dBHz
+thresholds (result.cn0 > 35dBHz) and ustrip it for a number in dB-Hz.
+Acquisition.generate_test_signal's keyword and returned field CN0 are
+renamed cn0, and the returned cn0 is in dBHz.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* AcquisitionPlan's field doppler_freqs and
+AcquisitionResults' field dopplers are renamed doppler_bins.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* the keyword num_noncoherent_accumulations of
+plan_acquire, acquire and acquire_stream, and AcquisitionPlan's
+field of that name, are renamed num_noncoherent_integrations, as
+AcquisitionResults and cfar_threshold already call it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* Acquisition.generate_test_signal's keyword doppler and
+returned field doppler are renamed carrier_doppler, and its keyword
+phase_offset (radians) is replaced by carrier_phase (cycles); divide by
+2π.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* AbstractNoiseEstimator, PlanInUseError and
+generate_test_signal are no longer exported. They are unchanged and
+documented; write Acquisition.generate_test_signal etc., or
+import them with using Acquisition: generate_test_signal, ….
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* AcquisitionResults' field system is renamed signal, and so
+is AcquisitionPlan's; read result.signal. generate_test_signal returns the
+generated samples in the field samples instead of signal; write
+(; samples) = generate_test_signal(...). The positional arguments keep their
+order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* plan_acquire throws an ArgumentError for BeiDou B1I or B3I
+when the PRNs mix GEO (1-5, 59-63) and other satellites and
+num_coherently_integrated_code_periods exceeds 2; plan the GEO PRNs
+separately. It also throws for GEO PRNs whose window is not a whole number
+of D2 bits (a multiple of 2 code periods) beyond one bit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* AcquisitionPlan's field num_data_bits is renamed num_bits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* recommend_sampling_freqs, SamplingFreqRecommendation,
+AD9361ClockPlan, AbstractSDRClockPlan, is_valid_sample_rate and
+sample_rate_range are removed. Choose a rate whose samples_per_code has
+small prime factors, and let plan_acquire pick the layout, with
+tune = true to measure it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+* Acquisition requires GNSSSignals 5. The signals passed to
+plan_acquire, acquire and acquire_stream, and held by AcquisitionResults,
+are GNSSSignals 5's: GalileoE1B(), GalileoE1C() and GPSL1C_P() now
+generate BOC(1,1) replicas, and GalileoE1B(CBOC), GalileoE1C(CBOC) and
+GPSL1C_P(TMBOC) the full modulation; the accessors are renamed
+(get_chip_rate, get_bit_rate, …). See the GNSSSignals 5 release notes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
 # [3.1.0](https://github.com/JuliaGNSS/Acquisition.jl/compare/v3.0.0...v3.1.0) (2026-11-12)
 
 
