@@ -1,11 +1,7 @@
-# src/sign_search_layout.jl
-#
-# The sign hypotheses of a sign search, in one place: which bit segments
-# each bit-edge alignment splits the coherent window into, which sign
-# combinations it searches, and the per-row signs of each hypothesis. The tile
-# kernel (`_sign_search_tile_power!`), the plan's scratch sizing and the CFAR
-# null model (`_sign_search_null`) all enumerate hypotheses through these
-# helpers, so they cannot disagree.
+# The sign hypotheses of a sign search: the bit segments of each bit-edge alignment,
+# their searched sign combinations and the per-row signs. The tile kernel, the plan's
+# scratch sizing and the CFAR null model all enumerate hypotheses here, so they
+# cannot disagree.
 
 # Shape of a sign search: a coherent window of `num_coh` code periods
 # (`num_coh · num_blocks` Doppler rows) holding `num_bits` bits,
@@ -24,21 +20,16 @@ _sign_search_layout(plan) = SignSearchLayout(plan.num_bits,
 """
     _edge_alignment(layout, edge) -> (; first_edge, bit_period, num_segments, combos)
 
-Bit segments of bit-edge alignment `edge` (0-based) and the sign
-combinations searched over them.
+Bit segments of bit-edge alignment `edge` (0-based) and the sign combinations searched
+over them. The window holds `num_bits` bits of `bit_period = num_coh ÷ num_bits` code
+periods, with the first bit edge `first_edge = edge · bit_period ÷ num_edges` code
+periods in. Aligned (`first_edge == 0`) that is `num_bits` whole bits, otherwise a
+partial bit, `num_bits − 1` whole bits and another partial bit; segments split at
+code-period boundaries (`_segment_rows`).
 
-The window holds `num_bits` bit periods of `bit_period = num_coh ÷
-num_bits` code periods; alignment `edge` puts the first bit edge
-`first_edge = edge · bit_period ÷ num_edges` code periods into the window.
-Aligned (`first_edge == 0`), the window is `num_bits` whole bits;
-otherwise a partial bit, the `num_bits − 1` whole bits and another partial
-bit, each with its own sign. Segment boundaries are code-period boundaries
-(`_segment_rows`).
-
-`combos` are the sign combinations, each an `Int` bitmask read by
-`_negates_segment`: segment 0 is always `+1` (only `|·|²` is used, so the global
-sign is free). A one-bit window at a nonzero alignment searches only the
-transition: its no-transition combination repeats alignment 0.
+`combos` are `Int` bitmasks read by `_negates_segment`; segment 0 is always `+1`, since
+only `|·|²` is used. A one-bit window at a nonzero alignment searches only the
+transition, as its no-transition combination repeats alignment 0.
 
 Approximation: in a code-phase column whose first code-period boundary is row
 `off > 0`, the leading `off` rows (less than one code period) belong to segment
@@ -60,12 +51,10 @@ end
 # Whether sign combination `combo` negates segment `seg ≥ 1`: bit `seg − 1`.
 @inline _negates_segment(combo::Int, seg::Int) = (combo >> (seg - 1)) & 1 == 1
 
-# Whether an alignment's sign combinations are each transformed directly, or
-# its segments are transformed once and combined by Gray code. A Gray step is
-# one fused pass over the tile; an FFTL tile FFT costs a few such passes plus
-# the sign modulation, so segments pay off from twice as many combinations as
-# segments on (measured: 8 over 4 segments 1.3× faster, 4 over 3 1.1–1.35×
-# slower).
+# Whether to transform each sign combination directly rather than each segment once,
+# combined by Gray code (one fused pass per step; a tile FFT costs a few such passes
+# plus the modulation). Segments pay off from twice as many combinations as segments
+# (measured: 8 over 4 segments 1.3× faster, 4 over 3 1.1–1.35× slower).
 @inline _direct_hypotheses(alignment) =
     length(alignment.combos) < 2 * alignment.num_segments
 
@@ -81,10 +70,8 @@ _num_segment_tiles(layout::SignSearchLayout) =
         _direct_hypotheses(alignment) ? 0 : alignment.num_segments
     end
 
-# Rows (1-based) of segment `seg` for a column whose first code-period boundary
-# is row `off` (0-based): segment boundaries are code-period boundaries, the
-# leading rows before `off` belong to segment 0, and the last segment ends at
-# the window's last row.
+# Rows (1-based) of segment `seg` for a column whose first code-period boundary is row
+# `off` (0-based); rows before `off` belong to segment 0.
 @inline function _segment_rows(alignment, seg::Int, off::Int, num_blocks::Int,
         num_doppler_bins::Int)
     lo = _segment_start_row(alignment, seg, off, num_blocks, num_doppler_bins)
@@ -104,12 +91,10 @@ end
 """
     _fill_hypothesis_signs!(signs, patterns, q, layout, alignment, combo, off)
 
-Per-row signs of one sign hypothesis, for a code-phase column whose first
-code-period boundary is row `off`: secondary-code pattern `q` (cyclic, see
-`_fill_rotation_signs!`) times the bit sign of each row's segment at
-`alignment` (`_edge_alignment`), with segment signs from `combo`. Shared by
-[`_sign_search_tile_power!`](@ref) and the CFAR null model
-(`_hypothesis_signs`).
+Per-row signs of one sign hypothesis, for a code-phase column whose first code-period
+boundary is row `off`: secondary-code pattern `q` (`_fill_rotation_signs!`) times the
+sign `combo` gives each row's segment at `alignment`. Shared by
+[`_sign_search_tile_power!`](@ref) and the CFAR null model (`_hypothesis_signs`).
 """
 function _fill_hypothesis_signs!(signs::AbstractVector{Float32}, patterns::Matrix{Float32},
         q::Int, layout::SignSearchLayout, alignment, combo::Int, off::Int)
@@ -124,9 +109,7 @@ function _fill_hypothesis_signs!(signs::AbstractVector{Float32}, patterns::Matri
     return signs
 end
 
-# Secondary-code signs of pattern `q` on the rows of segment `seg` at
-# `alignment`, zero elsewhere: the mask the segment-wise FFTs of
-# `_sign_search_tile_power!` apply.
+# Secondary-code signs of pattern `q` on segment `seg`'s rows, zero elsewhere.
 function _fill_segment_signs!(signs::AbstractVector{Float32}, patterns::Matrix{Float32},
         q::Int, layout::SignSearchLayout, alignment, seg::Int, off::Int)
     _fill_rotation_signs!(signs, patterns, q, off, layout.num_blocks)

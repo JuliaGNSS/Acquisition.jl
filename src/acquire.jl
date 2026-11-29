@@ -3,8 +3,8 @@
 """
     _parabolic_interp(left, peak, right) -> Float64
 
-Parabolic interpolation of a discrete peak.  Returns the fractional
-offset in bins relative to the peak bin that maximises the quadratic fit.
+Fractional offset, in bins from the peak bin, of the vertex of the parabola through
+three samples around a discrete peak.
 """
 function _parabolic_interp(left::Real, peak::Real, right::Real)
     denom = 2 * (2 * peak - left - right)
@@ -12,9 +12,8 @@ function _parabolic_interp(left::Real, peak::Real, right::Real)
     (right - left) / denom
 end
 
-# The (fft_size, num_coh*num_blocks) slice of the plan's signal-block FFT cache
-# belonging to 1-based accumulation step `step_idx` of 1-based Doppler pass
-# `pass_idx` (pass-major layout).
+# The (fft_size, num_coh*num_blocks) slice of the signal-block FFT cache for
+# accumulation step `step_idx` of Doppler pass `pass_idx` (1-based, pass-major).
 @inline function _signal_block_ffts_for_step(plan::AcquisitionPlan, step_idx::Int,
                                              pass_idx::Int)
     cols_per_segment = plan.num_coherently_integrated_code_periods * plan.num_blocks
@@ -23,11 +22,10 @@ end
     view(plan.signal_block_ffts, :, first_col + 1 : first_col + cols_per_segment)
 end
 
-# Fill the signal-block FFT cache for every Doppler pass and accumulation step:
-# pass `k` sees the signal downconverted by `intermediate_frequency + doppler_pass_offsets_hz[k]`,
-# which moves the band its FM-DBZP grid searches to baseband. The downconverted
-# segment lives in the plan's single `downconverted_samples`; the per-FFT temp comes from
-# thread 1's scratch slot — `_default_scratch(plan)` names that convention.
+# Fill the signal-block FFT cache for every Doppler pass and accumulation step.
+# Pass `k` downconverts by `intermediate_frequency + doppler_pass_offsets_hz[k]`,
+# moving the band its FM-DBZP grid searches to baseband. The FFT temp comes from
+# thread 1's scratch slot (`_default_scratch`).
 function _fill_signal_block_ffts!(plan::AcquisitionPlan, samples, segment_length,
                                   intermediate_frequency_hz, sampling_frequency_hz)
     main_scratch = _default_scratch(plan)
@@ -59,10 +57,8 @@ end
 """
     acquire!(plan::AcquisitionPlan, samples, prns; intermediate_frequency=0.0Hz, subsample_interpolation=false, store_power_bins=false) -> Vector{AcquisitionResults}
 
-Perform FM-DBZP acquisition using a pre-computed [`AcquisitionPlan`](@ref).
-
-Reuses all pre-allocated buffers in `plan`.  Multiple PRNs are processed in a single
-pass.
+Run FM-DBZP acquisition for `prns` with a pre-computed [`AcquisitionPlan`](@ref),
+reusing its buffers.
 
 # Arguments
 
@@ -73,17 +69,16 @@ pass.
 # Keyword Arguments
 
   - `intermediate_frequency`: Intermediate frequency (default: `0.0Hz`)
-  - `subsample_interpolation`: When `true`, apply parabolic interpolation to refine
-    the code phase and Doppler estimates below the grid resolution (default: `false`)
-  - `store_power_bins`: When `true`, copy the full Doppler × code-phase correlation
-    power matrix into each result's `power_bins` field (required for plotting).
-    When `false`, `power_bins` is `nothing` and no extra copy is made (default: `false`)
+  - `subsample_interpolation`: Refine code phase and Doppler below the grid resolution
+    by parabolic interpolation (default: `false`)
+  - `store_power_bins`: Copy the Doppler × code-phase power matrix into each result's
+    `power_bins` (needed for plotting); otherwise `power_bins` is `nothing`
+    (default: `false`)
 
 # Returns
 
-`Vector{AcquisitionResults}`, one entry per PRN in `prns`, ordered by `prns`. The call
-returns once the *last* PRN is done; use [`acquire_stream!`](@ref) to consume each
-result as soon as its own PRN finishes.
+`Vector{AcquisitionResults}` ordered by `prns`, once the last PRN is done;
+[`acquire_stream!`](@ref) yields each result as soon as its PRN finishes.
 
 # See also
 
@@ -98,12 +93,11 @@ function acquire!(
     store_power_bins::Bool = false,
 )
     segment_length = _validate_acquire_inputs(plan, samples, prns)
-    # Exclusive for the duration of the call. Throws rather than corrupting if an
-    # `acquire_stream!` on this plan is still running — see `PlanInUseError`.
+    # Throws `PlanInUseError` if a stream on this plan is still running.
     _claim_plan!(plan)
     try
-        # Float64 whatever unit/number type the caller used, so a search compiled
-        # once (e.g. in a precompile workload) serves every caller.
+        # Float64 regardless of the caller's number type, so one compiled search
+        # (e.g. from the precompile workload) serves every caller.
         _acquire!(plan, samples, prns, segment_length, Float64(ustrip(Hz, intermediate_frequency)),
             subsample_interpolation, store_power_bins, nothing)
     finally
@@ -111,10 +105,9 @@ function acquire!(
     end
 end
 
-# Argument checking shared by `acquire!` and `acquire_stream!`; returns the segment
-# length both paths go on to use. Split out because `acquire_stream!` runs the search
-# on another task: validating here, on the caller's task, makes a bad PRN or a too
-# short signal throw at the call site rather than surface later out of the channel.
+# Argument checks shared by `acquire!` and `acquire_stream!`; returns the segment
+# length. Runs on the caller's task so bad input throws at the call site, not later
+# out of a stream's channel.
 function _validate_acquire_inputs(plan::AcquisitionPlan, samples, prns)
     all(prn -> prn in plan.prns, prns) ||
         throw(ArgumentError("All requested PRNs must be in plan.prns. Got: $prns, available: $(plan.prns)"))
@@ -131,18 +124,14 @@ function _validate_acquire_inputs(plan::AcquisitionPlan, samples, prns)
 end
 
 # The search itself. `results_channel === nothing` is the batch API; otherwise each
-# PRN's result is published as it finishes (see `_foreach_prn_chunk`). Only
-# `acquire_stream!` passes a channel — it is never part of the public keyword set,
-# so there is exactly one way to stream and it is the one that owns the channel.
+# PRN's result is published as it finishes. Only `acquire_stream!` passes a channel,
+# so the channel is never caller-supplied.
 function _acquire!(plan::AcquisitionPlan, samples, prns, segment_length, intermediate_frequency_hz,
                    subsample_interpolation::Bool, store_power_bins::Bool, results_channel)
     sampling_frequency_hz = ustrip(Hz, plan.sampling_frequency)
 
-    # The N_nc==1 case streams build → reduce → extract per PRN: result
-    # statistics are reduced tile by tile and no power surface is materialised
-    # (unless the caller opts in via store_power_bins). The multistep path
-    # (N_nc>1) keeps per-PRN accumulation matrices because the surface carries
-    # state across signal segments.
+    # N_nc == 1 reduces each tile straight into the result statistics, with no power
+    # surface; N_nc > 1 needs an accumulated surface carried across segments.
     if plan.num_noncoherent_integrations == 1
         _acquire_sequential!(plan, samples, prns, segment_length, intermediate_frequency_hz,
             sampling_frequency_hz, subsample_interpolation, store_power_bins, results_channel)
@@ -156,12 +145,9 @@ end
     acquire_stream!(plan::AcquisitionPlan, samples, prns; intermediate_frequency=0.0Hz, subsample_interpolation=false, store_power_bins=false, buffer_size=length(prns)) -> Channel{AcquisitionResults}
 
 Streaming counterpart of [`acquire!`](@ref): start the search on its own task and
-return the `Channel` its results are published on *immediately*, before any PRN is
-done.
-
-Each [`AcquisitionResults`](@ref) is `put!` onto the channel the moment its own PRN is
-finished — one result per entry, in completion order — so a consumer can start tracking
-a satellite while the remaining PRNs are still being searched:
+immediately return a `Channel` onto which each [`AcquisitionResults`](@ref) is `put!`
+as soon as its PRN finishes (completion order), so tracking can start while other PRNs
+are still being searched:
 
 ```julia
 acquire_stream!(plan, samples, 1:32; intermediate_frequency) do results
@@ -171,67 +157,54 @@ acquire_stream!(plan, samples, 1:32; intermediate_frequency) do results
 end
 ```
 
-**Use the `do`-block form above unless you have a reason not to.** It shuts the search
-down however the block is left, which the channel-returning form cannot do: a `for`
-loop does not close the channel it iterates, so a plain `break` out of
-`for result in acquire_stream!(...)` leaves the search running and holding this plan.
-The next search on it then throws [`PlanInUseError`](@ref) — loud rather than corrupt,
-but still not what you wanted. Reach for the bare channel only when the consumer
-genuinely outlives the block, and then drain it or `close` it yourself.
+**Prefer the `do`-block form.** It stops the search however the block is left. A `for`
+loop does not close the channel it iterates, so a `break` out of
+`for result in acquire_stream!(...)` leaves the search running and holding the plan,
+and the next search on it throws [`PlanInUseError`](@ref). Use the bare channel only
+when the consumer outlives the block, and then drain or `close` it yourself.
 
-The channel belongs to the call, not to the caller:
+The channel:
 
-  - It is **closed once the last PRN has been published**, so the loop above ends on
-    its own — a consumer never has to count results to know the search is over.
-  - If the search throws, the channel is closed *with* that exception, which is raised
-    out of the iteration. A failed search surfaces in the consumer instead of hanging
-    it on a channel nothing will ever fill.
-  - Its element type is the plan's concrete result type, so the call is type stable and
-    the channel holds no boxed values.
+  - is **closed once the last PRN has been published**, so iteration ends on its own;
+  - is closed *with* the search's exception if it throws, raising it out of the
+    iteration instead of hanging the consumer;
+  - has the plan's concrete result type as element type (type stable, no boxing).
 
-On a 32-PRN GPS L1 C/A search at 2.048 MHz with 4 threads the first result reaches the
-consumer after 0.09 ms instead of the 0.72 ms the whole search takes, at no measurable
-cost to throughput.
+On a 32-PRN GPS L1 C/A search at 2.048 MHz with 4 threads the first result arrives
+after 0.09 ms instead of the 0.72 ms of the whole search, at no measurable throughput
+cost.
 
 # Arguments
 
   - `plan`: Pre-computed [`AcquisitionPlan`](@ref) (from [`plan_acquire`](@ref))
-  - `samples`: Complex baseband signal samples. Read by the search task after this
-    function has returned, so it must stay unmodified until the channel closes.
+  - `samples`: Complex baseband signal samples. Read after this function returns, so
+    it must stay unmodified until the channel closes.
   - `prns`: PRN numbers to search (must be a subset of `plan.prns`)
 
 # Keyword Arguments
 
-`intermediate_frequency`, `subsample_interpolation` and `store_power_bins` are exactly as in
-[`acquire!`](@ref). In addition:
-
-  - `buffer_size`: Capacity of the returned channel (default: `length(prns)` — every
-    result fits, so the search never waits for the consumer). A smaller buffer applies
-    backpressure: the chunk whose `put!` blocks waits for the consumer, holding no
-    scratch buffer while it does, so the other chunks keep searching. A consumer that
-    stops reading altogether will then eventually stall the search.
+  - `intermediate_frequency`, `subsample_interpolation`, `store_power_bins`: as in
+    [`acquire!`](@ref) (defaults: `0.0Hz`, `false`, `false`)
+  - `buffer_size`: Capacity of the returned channel (default: `length(prns)`, so the
+    search never waits for the consumer). With less, a chunk blocked in `put!` waits
+    for the consumer without holding a scratch buffer, so other chunks keep searching;
+    a consumer that stops reading eventually stalls the search.
 
 # Returns
 
 `Channel{AcquisitionResults{...}}`, one entry per PRN in `prns`, in completion order.
-[`acquire!`](@ref) returns the same results as a `Vector` ordered by `prns` instead.
 
 # Notes
 
-  - **The plan is in use until the search finishes.** The search writes into the
-    plan's buffers on another task, so `plan` cannot serve another `acquire!` /
-    `acquire_stream!` until this stream is done — attempting it throws
-    [`PlanInUseError`](@ref) rather than letting two searches share the buffers.
-    Iterating the channel to completion is what normally ends the search; the
-    `do`-block form additionally ends it on `break`, `return` and exceptions.
-  - **Abandoning a stream early** (channel-returning form only): `close` the channel
-    and the search unwinds at its next publish, but it may still be unwinding when
-    `close` returns — a closed channel does not yet mean a free plan, and there is no
-    handle here to wait on. Drain the channel instead, or use the `do`-block form,
-    which waits for you.
-  - With `store_power_bins = true` each result's `power_bins` aliases a plan-owned
-    buffer that the next `acquire!` for the same PRN overwrites, so a consumer that
-    keeps the surface must copy it before the next call.
+  - **The plan is in use until the search finishes**: another `acquire!` /
+    `acquire_stream!` on it throws [`PlanInUseError`](@ref). Iterating the channel to
+    completion ends the search; the `do`-block form also ends it on `break`, `return`
+    and exceptions.
+  - **Abandoning a stream early** (channel-returning form): after `close`, the search
+    unwinds at its next publish and may still hold the plan when `close` returns.
+    Drain the channel instead, or use the `do`-block form, which waits.
+  - With `store_power_bins = true` each `power_bins` aliases a plan-owned buffer that
+    the next `acquire!` for the same PRN overwrites; copy it to keep it.
 
 # See also
 
@@ -251,9 +224,8 @@ function acquire_stream!(
     return channel
 end
 
-# Shared by both `acquire_stream!` forms. Returns the channel *and* the search task:
-# the `do`-block form needs the task to join on, while the channel-returning form
-# above drops it (its caller shuts the search down by closing the channel).
+# Shared by both `acquire_stream!` forms. Returns the channel and the search task,
+# which only the `do`-block form joins on.
 function _start_acquire_stream(
     plan::AcquisitionPlan,
     samples,
@@ -263,21 +235,16 @@ function _start_acquire_stream(
     store_power_bins::Bool = false,
     buffer_size::Int = length(prns),
 )
-    # Copied because the search task reads `prns` after this call has returned; the
-    # caller must be free to reuse the vector it passed.
+    # Copied: the search task reads `prns` after this call returns.
     prns_vec = collect(Int, prns)
-    # Validated here rather than in the task so that a bad PRN or a too short signal
-    # throws at the call site, like it does for `acquire!`. Unitful conversion too:
-    # otherwise a unitless `intermediate_frequency` — an easy slip — would return a channel
-    # happily and only fail later, out of the iteration.
+    # Validate and convert units on the caller's task, so a bad PRN or a unitless
+    # `intermediate_frequency` throws here rather than out of the iteration.
     segment_length = _validate_acquire_inputs(plan, samples, prns_vec)
     intermediate_frequency_hz = Float64(ustrip(Hz, intermediate_frequency))   # see `acquire!`
     # Held until the search task finishes, not until this call returns.
     _claim_plan!(plan)
     try
-        # Concrete element type: `plan.acq_results_buf` is the plan's own results
-        # buffer, so this is the exact type the search produces — no boxing, and the
-        # return type follows from the type of `plan`.
+        # The exact type the search produces: no boxing, type stable in `plan`.
         channel = Channel{eltype(plan.acq_results_buf)}(buffer_size)
         search = Threads.@spawn try
             _acquire!(plan, samples, prns_vec, segment_length, intermediate_frequency_hz,
@@ -285,15 +252,11 @@ function _start_acquire_stream(
         finally
             _release_plan!(plan)
         end
-        # `bind` is what makes the channel the call's rather than the caller's: it
-        # closes the channel when the search task finishes, and closes it *with* the
-        # exception if the search failed, so the consumer sees the failure instead of
-        # an empty channel that never closes.
+        # Closes the channel when the search finishes, with its exception if it failed.
         bind(channel, search)
         return channel, search
     catch
-        # Nothing was spawned, so nothing will release the claim — e.g. a negative
-        # `buffer_size` throwing out of the `Channel` constructor.
+        # Nothing was spawned to release the claim (e.g. negative `buffer_size`).
         _release_plan!(plan)
         rethrow()
     end
@@ -302,9 +265,9 @@ end
 """
     acquire_stream!(f::Function, plan::AcquisitionPlan, samples, prns; kwargs...)
 
-Scoped form of [`acquire_stream!`](@ref): runs `f(results)` with `results` the channel
-the search publishes on, and shuts the search down when `f` returns — however it
-returns.
+Scoped form of [`acquire_stream!`](@ref): runs `f(results)` on the result channel and
+stops the search when `f` returns, however it returns. The recommended way to consume
+a stream and the only one safe to leave early (see the channel-returning form).
 
 ```julia
 acquire_stream!(plan, samples, 1:32; intermediate_frequency) do results
@@ -313,13 +276,6 @@ acquire_stream!(plan, samples, 1:32; intermediate_frequency) do results
     end
 end
 ```
-
-This is the recommended way to consume a stream, and the only one that is safe to
-leave early. The channel-returning form hands back a live search that a plain `break`
-does not stop — a `for` loop does not close the channel it iterates — leaving the
-search holding the plan's buffers. (It will not corrupt anything: the next search on
-that plan throws [`PlanInUseError`](@ref) rather than writing the same buffers twice.
-But it will not have been stopped either.)
 
 Returns whatever `f` returns. Takes the same keyword arguments as the channel-returning
 [`acquire_stream!`](@ref).
@@ -350,19 +306,15 @@ function acquire_stream!(
     end
 end
 
-# Shut a stream down and wait for the plan to be free again.
+# Stop a stream and wait for the plan to be free again.
 #
-# Cancellation is a flag rather than a thrown exception: the PRN loop checks it
-# between PRNs and returns normally, so the search task finishes cleanly and `wait`
-# below has nothing to unwrap. Draining is what makes that work — a chunk blocked in
-# `put!` on a full channel cannot see the flag until its `put!` completes, so the
-# results still in flight have to be taken off the channel. They are discarded: the
-# consumer has already stopped caring, and `bind` closes the channel once the search
-# task exits, which ends the drain.
+# Cancellation is a flag, checked between PRNs, so the search task returns normally.
+# The channel must be drained (results discarded) because a chunk blocked in `put!`
+# cannot see the flag until its `put!` completes; `bind` closes the channel when the
+# task exits, ending the drain.
 #
-# `propagate` is false when the scope is unwinding from an exception thrown by the
-# consumer. That exception is the one worth reporting, so a failure surfacing from the
-# search as we tear it down must not replace it.
+# `propagate` is false when unwinding from the consumer's exception, which must not
+# be replaced by a failure from the search.
 function _stop_acquire_stream!(plan::AcquisitionPlan, channel::Channel, search::Task,
                                propagate::Bool)
     plan.cancelled[] = true
@@ -373,19 +325,16 @@ function _stop_acquire_stream!(plan::AcquisitionPlan, channel::Channel, search::
     catch
         propagate && rethrow()
     end
-    # The flag is cleared by the next `_claim_plan!`, so a plan reused after a
-    # cancelled stream starts clean without this having to race the search task.
+    # The next `_claim_plan!` clears the flag, so this need not race the search task.
     return nothing
 end
 
 # Fill `downconverted_samples` with one downconverted code segment starting at `seg_start`.
 #
-# The carrier phasor is advanced by a Float64 recurrence and re-anchored with an
-# exact `sincos` every `_DOWNCONVERT_ANCHOR` samples. That is ~2× cheaper than a
-# `sincos` per sample — which matters because the signal is downconverted once
-# per Doppler pass — and more accurate: a Float32 phase `index × step` loses
-# precision as the index grows (0.02 error at a 250 kHz IF over 20k samples),
-# whereas the recurrence stays within ~1e-7 of the exact phasor.
+# The carrier phasor is a Float64 recurrence re-anchored with an exact `sincos` every
+# `_DOWNCONVERT_ANCHOR` samples: ~2× cheaper than a `sincos` per sample (this runs
+# once per Doppler pass) and within ~1e-7 of the exact phasor, whereas a Float32
+# phase `index × step` drifts (0.02 at a 250 kHz IF over 20k samples).
 function _downconvert!(downconverted_samples, samples, seg_start, segment_length, intermediate_frequency_hz, sampling_frequency_hz)
     if iszero(intermediate_frequency_hz)
         downconverted_samples .= ComplexF32.(view(samples, seg_start:seg_start + segment_length - 1))
@@ -407,32 +356,25 @@ end
 
 const _DOWNCONVERT_ANCHOR = 256
 
-# Cooperative preemption (Issue #89). Julia's scheduler will not take a thread
-# away from a running task, so without these yields the per-PRN work is one
-# uninterruptible region per chunk — at 8 threads and 32 PRNs, ~1 ms of it,
-# which is the entire epoch budget of a 1 kHz tracking loop sharing the process.
-# `plan.preempt_block_stride` (from `plan_acquire(; max_blocking_time)`) bounds
-# that region instead; `0` means unbounded, the default.
+# Cooperative preemption (#89). Julia never takes a thread from a running task, so
+# without yields each chunk is one uninterruptible region (~1 ms at 8 threads and
+# 32 PRNs: the whole epoch budget of a co-resident 1 kHz tracking loop).
+# `plan.preempt_block_stride` (from `plan_acquire(; max_blocking_time)`) bounds it;
+# `0`, the default, means unbounded. Two yield points:
 #
-# Two yield points, both on the boundaries the kernels already have:
+#   * `_maybe_yield_block`, every `stride` code blocks within a PRN. It yields while
+#     HOLDING a scratch slot, which is safe only because there are never more chunks
+#     than slots (`_foreach_prn_chunk`). It skips the final block, which
+#     `_maybe_yield_prn` covers.
+#   * `_maybe_yield_prn`, between PRNs of a chunk, outside the claim; without it
+#     the gap between yields could reach twice the stride.
 #
-#   * `_maybe_yield_block` inside a PRN's code-block loop, every `stride`
-#     blocks. This one fires while the task HOLDS a scratch slot, which is safe
-#     only because the loop never runs more chunks than there are slots
-#     (`_foreach_prn_chunk`), so no chunk can ever be blocked waiting for one.
-#     It skips the final block because `_maybe_yield_prn` covers that boundary.
-#   * `_maybe_yield_prn` between the PRNs of a chunk, outside the claim. Without
-#     it the tail of one PRN's block loop would run straight into the head of
-#     the next, and the gap between yields could reach twice the stride.
-#
-# Reserving a thread instead (spawning fewer chunks than there are slots) was
-# measured against this and lost: it buys the same jitter only at ~15% of
-# throughput at 8 threads and ~22% at 4, pays that cost even when nothing else
-# is running, and needs to be told how many other runnable tasks exist — with
-# two tracking channels a one-thread reserve is worse than doing nothing.
+# Reserving a thread instead was measured and lost: ~15% throughput at 8 threads
+# and ~22% at 4, paid even when idle, and it must know how many other tasks run
+# (with two tracking channels a one-thread reserve is worse than nothing).
 #
 # `block_idx` counts code blocks across Doppler passes (`(pass_idx - 1) *
-# num_blocks + col_block_idx`), so the stride holds across pass boundaries too.
+# num_blocks + col_block_idx`), so the stride holds across pass boundaries.
 @inline function _maybe_yield_block(plan::AcquisitionPlan, block_idx::Int)
     stride = plan.preempt_block_stride[]
     stride == 0 && return nothing
@@ -441,49 +383,31 @@ const _DOWNCONVERT_ANCHOR = 256
     return nothing
 end
 
-# Takes the stride by value rather than the plan: this one is called from the
-# body of a spawned chunk task, and `AcquisitionPlan` is a large immutable
-# struct, so capturing it there would inline all ~300 bytes of it into every
-# chunk closure. The stride is written once at the end of `plan_acquire` and
-# read-only from then on, so reading it once per `acquire!` is equivalent.
+# Takes the stride, not the plan: a spawned chunk closure capturing the large
+# immutable `AcquisitionPlan` would inline all ~300 bytes of it. The stride is
+# fixed after `plan_acquire`, so reading it once per `acquire!` is equivalent.
 @inline function _maybe_yield_prn(preempt_block_stride::Int, is_last::Bool)
     (iszero(preempt_block_stride) || is_last) && return nothing
     yield()
     return nothing
 end
 
-# Run `f(result_idx)` over the per-PRN index range `idxs`, split into contiguous
-# chunks — one chunk per scratch slot, i.e. `min(nthreads, num_cores, num_prns)`
-# of them, so the pool is never oversubscribed and `_claim_scratch!` never has
-# to wait.
+# Run `f(result_idx)` over `idxs` in contiguous chunks, one per scratch slot
+# (`min(nthreads, num_cores, num_prns)`), so `_claim_scratch!` never waits.
 #
-# The loop is driven by `Threads.@spawn` rather than Polyester's `@batch
-# per=core`. Polyester parks its workers as sticky tasks pinned to thread ids
-# 2..nthreads() (`jl_set_task_tid`) that spin without yielding, outside Julia's
-# threadpools entirely. Those threads are then unavailable to every other task
-# in the process for the duration of an `acquire!` — which starves a co-resident
-# soft-real-time loop (e.g. tracking feeding a hardware correlator) for as long
-# as the acquisition runs, and conversely lets such a loop stall `@batch` by
-# occupying one of the threads it is waiting on. Ordinary tasks are scheduled
-# cooperatively with everything else.
+# Uses `Threads.@spawn`, not Polyester's `@batch per=core`: Polyester pins spinning,
+# non-yielding workers to threads 2..nthreads() outside Julia's threadpools, which
+# starves a co-resident soft-real-time loop (e.g. tracking feeding a hardware
+# correlator) for the whole acquisition, and lets such a loop stall `@batch` in turn.
 #
-# The LAST chunk runs inline on the calling task, as `@batch per=core` did with
-# the calling thread. That is not just a saved spawn: the caller has, just
-# before this, filled `downconverted_samples` and the signal-block FFT cache, so running a
-# chunk on it keeps that cache hot in the same core. Handing every chunk to
-# another thread instead costs ~10% on single-PRN calls, growing with the cache
-# (2 ms on a 20 ms coherent acquire! at 5 MHz), because the correlation then
-# pulls the whole cache across cores. At one chunk this degenerates to a plain
-# inline call — no task, no `@sync`, no allocation.
+# The LAST chunk runs inline on the calling task, which has just filled the
+# signal-block FFT cache and so has it hot; spawning every chunk costs ~10% on
+# single-PRN calls, growing with the cache (2 ms on a 20 ms coherent acquire! at
+# 5 MHz). One chunk is a plain inline call: no task, no `@sync`, no allocation.
 #
-# `channel === nothing` is the batch API: nothing is published while the loop
-# runs and the caller reads `results` after the last chunk has joined. With a
-# channel (`acquire_stream!`), each chunk `put!`s its own results as it finishes
-# them — several chunks therefore publish concurrently, which is why the channel
-# is a `Base.Channel`: it is a thread-safe multi-producer queue, where a
-# single-producer/single-consumer ring buffer would be corrupted rather than
-# merely slowed. `acquire_stream!` constructs it, so that cannot be got wrong
-# from the outside.
+# With a channel (`acquire_stream!`), chunks `put!` their results concurrently, so
+# it must be a thread-safe multi-producer queue like `Base.Channel`; an SPSC ring
+# buffer would be corrupted.
 @inline function _foreach_prn_chunk(
     f::F,
     plan::AcquisitionPlan,
@@ -498,12 +422,8 @@ end
     lo = first(idxs)
     stride = plan.preempt_block_stride[]
     emit = _prn_emitter(results, channel)
-    # Passed by value for the same reason as `stride`: a chunk body that captured
-    # `plan` would inline the whole struct into every spawn. `cancelled` is a
-    # heap-allocated `Atomic`, so this captures one pointer.
+    # Not `plan`, as for `stride`; the `Atomic` captures as one pointer.
     cancelled = plan.cancelled
-    # Single chunk (one PRN, one slot, or a single-threaded process): run it
-    # here. Skipping `@sync` too keeps this path allocation-free.
     if isone(nchunks)
         _run_prn_chunk(f, emit, stride, cancelled, lo:last(idxs))
         return nothing
@@ -515,13 +435,9 @@ end
                 Threads.@spawn _run_prn_chunk(f, emit, stride, cancelled, chunk)
             end
         end
-        # Throwing out of a `@sync` block skips its own join, which would leave
-        # the spawned chunks running detached — still holding scratch slots and
-        # still writing into the plan's buffers after `acquire!` has returned,
-        # corrupting the next call. So the inline chunk hands its exception back
-        # instead of throwing, and it is rethrown below once `sync_end` has
-        # joined every chunk. An `emit` into a closed channel is the reachable
-        # way in; before, only a bug in the correlation itself could get here.
+        # Throwing out of `@sync` skips its join, leaving spawned chunks writing
+        # the plan's buffers after return. So the inline chunk returns its
+        # exception (e.g. `emit` into a closed channel), rethrown once all joined.
         inline_err = _run_prn_chunk_catching(f, emit, stride, cancelled,
             (lo + (nchunks - 1) * chunk_len):last(idxs))
     end
@@ -539,19 +455,15 @@ _run_prn_chunk_catching(f::F, emit::E, stride::Int, cancelled, chunk) where {F,E
     end
 
 # One chunk of the PRN loop: `f(result_idx)` computes and stores the result,
-# `emit(result_idx)` publishes it. Kept out of the spawned chunk task's body so
-# that body stays a plain function call.
+# `emit(result_idx)` publishes it. A separate function so the spawned task body
+# stays a plain call.
 #
-# `emit` runs outside the scratch claim `f` makes and releases, so a `put!` that
-# blocks on a full channel never holds a scratch slot — the other chunks keep
-# running, and `_claim_scratch!` still never has to wait.
+# `emit` runs outside `f`'s scratch claim, so a `put!` blocked on a full channel
+# never holds a slot.
 #
-# The cancellation check is BEFORE `f`, not after `emit`: a stream abandoned by its
-# consumer should stop at the next PRN boundary, not run one more full PRN search
-# first. A chunk already blocked in `put!` cannot see the flag until that `put!`
-# completes, which is why `_stop_acquire_stream!` drains the channel rather than
-# relying on the flag alone. For the batch API the flag is never set, so this is one
-# relaxed atomic load per PRN against a ~90 µs search.
+# The cancellation check precedes `f` so an abandoned stream stops at the next PRN
+# boundary rather than after one more search. For the batch API it is one relaxed
+# atomic load per PRN against a ~90 µs search.
 @inline function _run_prn_chunk(f::F, emit::E, preempt_block_stride::Int, cancelled,
                                 chunk) where {F,E}
     for result_idx in chunk
@@ -563,28 +475,20 @@ _run_prn_chunk_catching(f::F, emit::E, stride::Int, cancelled, chunk) where {F,E
     return nothing
 end
 
-# Publishing step of `_run_prn_chunk`. The batch API passes `_no_emit`, a
-# singleton the specialisation compiles away — no closure, nothing captured.
+# Publishing step of `_run_prn_chunk`; the batch API's `_no_emit` compiles away.
 _no_emit(::Int) = nothing
 _prn_emitter(results, ::Nothing) = _no_emit
-# Bounds-checked deliberately: `results` is `plan.acq_results_buf`, which the next
-# search `resize!`s. One checked read per PRN is free against the search itself, and
-# turns any future lifetime bug here into a `BoundsError` rather than a wild load of
-# a pointer-bearing struct.
+# Bounds-checked deliberately: the next search `resize!`s `results`, so a lifetime
+# bug becomes a `BoundsError`, not a wild load. Free against the search itself.
 _prn_emitter(results, channel) = result_idx -> put!(channel, results[result_idx])
 
-# Multistep path (N_nc > 1), PRN-outer: the per-segment signal-block FFTs are
-# precomputed once for ALL segments (same total FFT work as the former
-# per-segment cache — no recompute anywhere), then each parallel chunk carries
-# one PRN through every accumulation step against its claimed scratch slot's
-# accumulator and extracts the result before moving to the next PRN. This
-# bounds the number of live power surfaces by `min(nthreads, num_cores,
-# num_prns)` instead of one per PRN, and removes the per-step thread barriers
-# the former segment-outer loop needed.
+# Multistep path (N_nc > 1), PRN-outer: the signal-block FFTs of ALL segments are
+# computed once, then each chunk carries one PRN through every accumulation step in
+# its scratch slot's accumulator and extracts the result. This bounds live power
+# surfaces by the slot count rather than one per PRN, with no per-step barriers.
 function _acquire_multistep!(plan, samples, prns, segment_length, intermediate_frequency_hz,
                               sampling_frequency_hz, subsample_interpolation, store_power_bins,
                               results_channel)
-    # Fill the all-segment, all-pass signal-block FFT cache.
     _fill_signal_block_ffts!(plan, samples, segment_length, intermediate_frequency_hz, sampling_frequency_hz)
 
     results = resize!(plan.acq_results_buf, length(prns))
@@ -602,9 +506,7 @@ function _acquire_multistep!(plan, samples, prns, segment_length, intermediate_f
     return results
 end
 
-# One PRN of the multistep path: claim a scratch slot, accumulate every
-# non-coherent step into its accumulator, extract, release. Kept out of the
-# spawned chunk task's body so that body stays a plain function call.
+# One PRN of the multistep path: claim a slot, accumulate every step, extract.
 function _acquire_one_multistep!(plan, results, prns, result_idx, samples,
         intermediate_frequency_hz, sampling_frequency_hz, chip_rate_hz, code_length, code_period,
         num_doppler_bins, doppler_step, subsample_interpolation, store_power_bins)
@@ -630,12 +532,8 @@ function _acquire_one_multistep!(plan, results, prns, result_idx, samples,
     return nothing
 end
 
-# Sequential path used when num_noncoherent_integrations == 1: per PRN, the
-# tiled build+reduce streams the power cells straight into the result
-# statistics (global peak, per-row sums for the noise estimate) — the
-# (num_doppler_bins × num_code_phase_bins) power surface is only materialised
-# into the per-PRN result buffer when the caller requests it via
-# `store_power_bins = true`.
+# Sequential path (N_nc == 1): per PRN, power cells stream straight into the result
+# statistics (see `_acquire_prn_streamed!`).
 function _acquire_sequential!(plan, samples, prns, segment_length, intermediate_frequency_hz,
                                sampling_frequency_hz, subsample_interpolation, store_power_bins,
                                results_channel)
@@ -657,8 +555,7 @@ function _acquire_sequential!(plan, samples, prns, segment_length, intermediate_
     return results
 end
 
-# One PRN of the sequential (N_nc == 1) path. Kept out of the spawned chunk
-# task's body so that body stays a plain function call.
+# One PRN of the sequential path.
 function _acquire_one_sequential!(plan, results, prns, result_idx, samples,
         intermediate_frequency_hz, sampling_frequency_hz, chip_rate_hz, code_length, code_period,
         num_doppler_bins, doppler_step, subsample_interpolation, store_power_bins)
@@ -682,10 +579,8 @@ function _acquire_one_sequential!(plan, results, prns, result_idx, samples,
     return nothing
 end
 
-# Fetch (allocating on first use) the cached per-PRN power-surface buffer used
-# when the caller opts in via `store_power_bins = true`. This is the ONLY place
-# the full (num_doppler_bins × num_code_phase_bins) surface is materialised on
-# the sequential path.
+# The per-PRN (num_doppler_bins × num_code_phase_bins) `store_power_bins` buffer,
+# allocated on first use; the only full surface on the sequential path.
 function _get_result_buffer!(plan::AcquisitionPlan, prn_idx::Int)
     cached = plan.result_buffers[prn_idx]
     buf = cached === nothing ?
@@ -695,22 +590,16 @@ function _get_result_buffer!(plan::AcquisitionPlan, prn_idx::Int)
     return buf
 end
 
-# Streamed per-PRN pipeline for the sequential (N_nc == 1) path: build each
-# coherent tile, transform it to the Doppler domain, and reduce every power
-# cell on the fly — global peak (value, row, column), per-row power sums
-# (feeding the OppositeRow noise estimate) and, when the plan's estimator needs
-# them, per-column sums (GlobalMean). Cell values are written out only when
-# `store_buf` is provided.
+# Streamed per-PRN pipeline of the sequential path: build each coherent tile,
+# transform it to the Doppler domain and reduce every power cell on the fly into
+# the global peak, per-row sums (OppositeRow noise) and, if the estimator needs
+# them, per-column sums (GlobalMean). Cells are stored only into `store_buf`.
 #
-# Peak tie-breaking: the first maximum in (Doppler pass, column block, code
-# phase within the block, rotation, sorted Doppler row) order wins — on the
-# rotation path every rotation of a tile is reduced before its per-column maxima
-# are folded in code-phase-major order (`_fold_tile_peaks`), the same order as
-# the former per-column rotation kernel.
+# Ties go to the first maximum in (Doppler pass, column block, code phase in the
+# block, rotation, sorted Doppler row) order (see `_fold_tile_peaks`).
 #
-# Returns `(peak_power, peak_doppler_bin, peak_col)` with `peak_doppler_bin` in
-# sorted-Doppler row order and `peak_col` indexing the effective cp axis
-# (including the rotation-slice offset).
+# Returns `(peak_power, peak_doppler_bin, peak_col)`: sorted-Doppler row and
+# effective cp-axis column (including the rotation-slice offset).
 function _acquire_prn_streamed!(
     plan::AcquisitionPlan,
     scratch,
@@ -737,8 +626,8 @@ function _acquire_prn_streamed!(
     peak_doppler_bin = 1
     peak_col = 1
 
-    # Doppler passes run one after another, each over the full code-phase
-    # range, and each fills its own rows of the stitched grid.
+    # Each Doppler pass covers the full code-phase range and fills its own rows of
+    # the stitched grid.
     for pass_idx in 1:plan.num_doppler_passes
         signal_block_ffts = _signal_block_ffts_for_step(plan, 1, pass_idx)
         rows = _pass_rows(plan, pass_idx)
@@ -763,17 +652,14 @@ function _acquire_prn_streamed!(
     return peak_power, peak_doppler_bin, peak_col
 end
 
-# Reduce one Doppler-domain transposed tile `(block_size, pass_fft_bins)` in
-# raw FFT-bin order — complex (see `_build_doppler_tile_t!`) or already power
-# (see `_sign_search_tile_power!`) — into the streaming statistics: per sorted
-# (fftshifted) Doppler row sums, optional per-code-phase column sums and stored
-# power, written at effective cp columns `dest_col_offset .+ (1:block_size)`.
-# Only the pass's kept `rows` are reduced, into their rows of the stitched grid
-# (see `PassRows`); `col_sums` accumulates across passes, the caller zeroes it
-# once per PRN. The per-column maxima (first max in sorted-row order) and their
-# stitched rows are left in column `slice` of `col_max`/`col_max_row` for
-# `_fold_tile_peaks` (indexed in place rather than through a column view, which
-# costs SIMD throughput).
+# Reduce one Doppler-domain transposed tile `(block_size, pass_fft_bins)` in raw
+# FFT-bin order, complex (`_build_doppler_tile_t!`) or power
+# (`_sign_search_tile_power!`), into sorted (fftshifted) Doppler row sums, optional
+# column sums and stored power at cp columns `dest_col_offset .+ (1:block_size)`.
+# Only the pass's kept `rows` are reduced (see `PassRows`); `col_sums` accumulates
+# across passes (zeroed once per PRN by the caller). Per-column maxima and their
+# stitched rows go to column `slice` of `col_max`/`col_max_row` for
+# `_fold_tile_peaks`, indexed in place because a column view costs SIMD throughput.
 function _stream_power_tile_t!(
     row_sums::Vector{Float32},
     col_sums::Vector{Float32},
@@ -820,10 +706,9 @@ function _stream_power_tile_t!(
     return nothing
 end
 
-# Fold one tile's per-column maxima — `col_max[c, s]` / `col_max_row[c, s]` for
-# local code phase `c` and rotation slice `s` (one slice off the rotation path),
-# see `_stream_power_tile_t!` — into the running peak, code-phase-major so a
-# tie goes to the lowest code phase, then the lowest rotation.
+# Fold one tile's per-column maxima `col_max[c, s]` / `col_max_row[c, s]` (local
+# code phase `c`, rotation slice `s`) into the running peak; a tie goes to the
+# lowest code phase, then the lowest rotation.
 function _fold_tile_peaks(
     col_max::Matrix{Float32},
     col_max_row::Matrix{Int},
@@ -834,11 +719,9 @@ function _fold_tile_peaks(
     peak_col::Int,
 )
     block_size, num_slices = size(col_max)
-    # Per slice, the first maximum above the running peak (a plain 1-D scan —
-    # measured ~2× faster than a nested code-phase-major loop, and faster still
-    # than leaner variants that drop the row load); then across slices the
-    # larger value wins, a tie the lower code phase — slices ascend, so a tie on
-    # both keeps the lower rotation. Same result as one code-phase-major scan.
+    # Per slice, a 1-D scan for the first maximum above the running peak (~2× faster
+    # than a nested code-phase-major loop); across slices the larger value, then the
+    # lower code phase, wins. Same result as one code-phase-major scan.
     best_power = peak_power
     best_row = peak_doppler_bin
     best_c = 0
@@ -867,16 +750,11 @@ function _fold_tile_peaks(
     return best_power, best_row, col_offset + (best_s - 1) * samples_per_code + best_c
 end
 
-# Recompute the Doppler-power column `global_col` (index into the effective cp
-# axis, i.e. including the rotation-slice offset) of Doppler pass `pass_idx`
-# into `dest`, in that pass's sorted-Doppler row order (all `pass_fft_bins`
-# rows; see `_doppler_row_to_pass`). Rebuilds the one tile the column lives in —
-# pass_fft_bins double-block IFFTs plus one tile reduction, ~1/block_size of a
-# full pass — so subsample interpolation can read peak-neighbour cells without
-# the power surface ever having been materialised. Each path runs the same
-# transform as the streamed pass, so the neighbours are bit-identical to the
-# cells the peak search saw. Used only when store_power_bins is off (otherwise
-# the neighbours are read back from the stored buffer).
+# Recompute power column `global_col` (effective cp axis) of Doppler pass `pass_idx`
+# into `dest`, in that pass's sorted-Doppler order (all `pass_fft_bins` rows; see
+# `_doppler_row_to_pass`), for subsample interpolation without `store_power_bins`.
+# Rebuilds one tile (~1/block_size of a pass) with the same transform as the
+# streamed pass, so the cells are bit-identical to those the peak search saw.
 function _recompute_column_power!(
     dest::Vector{Float32},
     plan::AcquisitionPlan,
@@ -916,20 +794,18 @@ function _gather_power_column!(dest::Vector{Float32},
 end
 
 # Exact secondary-code phase estimate. The FM-DBZP rotation index (`rotation_block`)
-# is ±1 at worst-case code phases — the chip and the sub-chip code phase entangle in
-# the factored search. So instead, with the peak's `(doppler, code_phase)` in hand,
-# we despread the first `L` per-coherent-period prompt correlations against each of the
-# `L` secondary-code rotations and take the strongest. A full secondary-code period of
-# coherent despread is the unambiguous case (bounded periodic autocorrelation), so this
-# is exact at every code phase. `L = num_secondary_rotations` and only the first `L`
-# periods are used, so an unknown bit flip at a bit boundary (N > L) never
-# enters — the NH-phase is constant across bits anyway (N is a multiple of L).
+# is off by ±1 at worst-case code phases, where chip and sub-chip code phase entangle.
+# Instead, at the peak's `(doppler, code_phase)`, despread the first `L =
+# num_secondary_rotations` per-period prompt correlations against each of the `L`
+# secondary-code rotations and take the strongest: a full secondary-code period is
+# unambiguous (bounded periodic autocorrelation), so this is exact at every code
+# phase. Using only the first `L` periods keeps an unknown bit flip (N > L) out; the
+# NH phase is constant across bits anyway (N is a multiple of L).
 #
-# Carrier (intermediate frequency + Doppler) wipe-off uses an incremental complex phasor reset each
-# period (one `sincos` per period, not per sample) to stay cheap and bound Float32
-# drift to within a primary-code period. The primary-code reference is generated once
-# per call; for signals whose `gen_code` bakes the secondary code (e.g. GPS L5I) it
-# carries a single constant chip, a global ±1 that cancels in the magnitude `argmax`.
+# Carrier wipe-off uses a phasor reset each period (one `sincos` per period), bounding
+# Float32 drift to one primary-code period. Where `gen_code` bakes in the secondary
+# code (e.g. GPS L5I) the reference carries one constant chip, a global ±1 that
+# cancels in the magnitude `argmax`.
 function _estimate_secondary_code_phase(plan, prn, samples, intermediate_frequency_hz,
                                         sampling_frequency_hz, code_phase, doppler_hz)
     signal = plan.signal
@@ -938,11 +814,11 @@ function _estimate_secondary_code_phase(plan, prn, samples, intermediate_frequen
     sec = get_secondary_code(signal)
     code = gen_code(spc, signal, prn, plan.sampling_frequency, get_chip_rate(signal), code_phase)
     phase_step = -2.0 * π * (intermediate_frequency_hz + doppler_hz) / sampling_frequency_hz
-    dphi = ComplexF32(cos(phase_step), sin(phase_step))   # per-sample carrier rotation
+    dphi = ComplexF32(cos(phase_step), sin(phase_step))
     zs = Vector{ComplexF32}(undef, L)
     @inbounds for k in 0:L-1
         base = k * spc
-        s0, c0 = sincos(phase_step * base)                # reset phasor each period
+        s0, c0 = sincos(phase_step * base)
         carr = ComplexF32(c0, s0)
         acc = zero(ComplexF32)
         for n in 0:spc-1
@@ -967,17 +843,14 @@ function _estimate_secondary_code_phase(plan, prn, samples, intermediate_frequen
     return best_r
 end
 
-# Whether a peak is strong enough to run the secondary-code phase estimator:
-# the CFAR test of `is_detected` at its default pfa. Absent PRNs in a wide
-# search pay nothing for the estimator (it's the few detected PRNs that run it).
+# Whether a peak clears the CFAR test of `is_detected` at its default pfa, gating
+# the secondary-code phase estimator: a non-detected PRN would only despread noise,
+# so its phase stays `nothing` and absent PRNs in a wide search pay nothing.
 #
-# The cell count INCLUDES the rotation expansion: the rotation path's power_bins
-# is `num_doppler_bins × (samples_per_code × num_secondary_rotations)`. Omitting
-# the `× num_secondary_rotations` understates the cell count L-fold, dropping
-# the CFAR threshold enough that pure-noise peaks clear it and the estimator
-# fires on absent PRNs — that was the AcquireSignals/L5I regression. This
-# matches `get_num_cells` of the result — the public `is_detected` undercounted
-# the same way until issue #70.
+# The cell count INCLUDES the rotation expansion (`num_doppler_bins ×
+# samples_per_code × num_secondary_rotations`, as `get_num_cells`); without it the
+# threshold drops enough for noise peaks to fire the estimator on absent PRNs
+# (the AcquireSignals/L5I regression; same undercount fixed in #70).
 function _passes_secondary_phase_gate(plan, num_doppler_bins, peak_to_noise)
     num_cells = num_doppler_bins * plan.samples_per_code * plan.num_secondary_rotations
     threshold = _cfar_threshold(0.01, num_cells, plan.num_noncoherent_integrations,
@@ -985,10 +858,9 @@ function _passes_secondary_phase_gate(plan, num_doppler_bins, peak_to_noise)
     return peak_to_noise > threshold
 end
 
-# Read the peak out of `power_bins` and assemble an AcquisitionResults. Used by
-# both the sequential and multistep paths; in the sequential path `power_bins`
-# is the per-thread accumulator (and is reused by the next PRN), so the
-# store_power_bins copy must happen here before this function returns.
+# Read the peak out of `power_bins` and assemble an AcquisitionResults (multistep
+# path). `power_bins` is the slot's accumulator, reused by the next PRN, so the
+# `store_power_bins` copy must happen here.
 function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, intermediate_frequency_hz,
                           sampling_frequency_hz, chip_rate_hz, code_length, code_period,
                           num_doppler_bins, doppler_step, subsample_interpolation, store_power_bins)
@@ -1003,35 +875,20 @@ function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, inte
     )
 
     peak_to_noise = (signal_power + noise_power) / noise_power
-    # C/N₀ is carrier power over noise power *spectral density*, so it carries
-    # units of Hz and belongs to the signal and the front end, not to the search.
-    # What the peak search measures is a signal-to-noise ratio, and coherent
-    # integration over `T` makes that ratio `(C/N₀)·T`, so `T` has to be divided
-    # back out — and `T` is the *coherent* integration time, the span the peak's
-    # `signal_power` was actually accumulated over. Dividing by one code period
-    # instead reported `10·log₁₀(N)` dB too much (10 dB at the ten-period
-    # integration used for weak-signal acquisition), which made the number vary
-    # with the search configuration and so incomparable with a tracking loop's
-    # C/N₀ or with any fixed dB-Hz threshold.
-    #
-    # Noncoherent accumulation needs no term: summing `M` power surfaces scales
-    # the signal and noise means alike, so their ratio is unchanged in
-    # expectation.
-    #
-    # The result is a lower bound on the true C/N₀. Real coherent gain is
-    # `(C/N₀)·T·L` with `L ≤ 1` absorbing residual frequency error inside the
-    # Doppler bin, oscillator phase noise, and any bit transition inside
-    # `T`; recovering `L` would need it estimated separately. The remaining bias
-    # is in the conservative direction for a detection or quality gate.
+    # The peak SNR after coherent integration over `T` is `(C/N₀)·T`, so dividing
+    # by `T` gives C/N₀ in Hz, independent of the search configuration. `T` is the
+    # *coherent* integration time (N code periods), the span `signal_power` was
+    # accumulated over; one code period would overstate C/N₀ by `10·log₁₀(N)` dB.
+    # Noncoherent accumulation needs no term: it scales signal and noise means
+    # alike. The result is a lower bound: real coherent gain is `(C/N₀)·T·L` with
+    # loss `L ≤ 1` (residual in-bin frequency error, phase noise, bit transitions),
+    # conservative for a detection or quality gate.
     coherent_integration_time = plan.num_coherently_integrated_code_periods * code_period
     cn0 = dBHz(signal_power / noise_power / coherent_integration_time)
 
-    # On the rotation path the cp axis is expanded to
-    # `samples_per_code * num_secondary_rotations` and the peak col encodes
-    # `(cp_within, rotation_idx)` together. We decode `cp_within` for the public
-    # `code_phase`; the secondary-code phase is recovered exactly further below
-    # via `_estimate_secondary_code_phase` (the raw `rotation_idx` is ±1 at
-    # worst-case code phases, so it is not used for the public field).
+    # On the rotation path the cp axis is `samples_per_code * num_secondary_rotations`
+    # long and a column encodes `(cp_within, rotation_idx)`. Only `cp_within` is used;
+    # the secondary-code phase comes from `_estimate_secondary_code_phase`.
     samples_per_code = plan.samples_per_code
     rotation_block = (code_bin_idx - 1) ÷ samples_per_code
     scrambled_col = (code_bin_idx - 1) % samples_per_code
@@ -1039,9 +896,8 @@ function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, inte
     code_phase = mod(-delay_samples * chip_rate_hz / sampling_frequency_hz, code_length)
 
     if subsample_interpolation
-        # Neighbouring columns for parabolic interpolation must stay within the
-        # SAME rotation block (different blocks correspond to different NH10
-        # hypotheses and aren't physically adjacent in cp).
+        # Neighbours stay within the SAME rotation block: other blocks are other
+        # secondary-code hypotheses, not adjacent code phases.
         num_code_bins = samples_per_code
         col_left  = mod(scrambled_col - 1, num_code_bins) + rotation_block * samples_per_code
         col_right = mod(scrambled_col + 1, num_code_bins) + rotation_block * samples_per_code
@@ -1057,8 +913,8 @@ function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, inte
 
     doppler = plan.doppler_bins[doppler_bin_idx]
     dop_row_left, dop_row_right = _doppler_neighbour_rows(plan, doppler_bin_idx)
-    # A peak on the edge row of a stitched grid has no neighbour beyond it, so
-    # its Doppler is not interpolated.
+    # A peak on the edge row of a stitched grid has no outer neighbour: no Doppler
+    # interpolation.
     if subsample_interpolation && dop_row_left != 0 && dop_row_right != 0
         dop_left  = power_bins[dop_row_left, code_bin_idx]
         dop_peak  = power_bins[doppler_bin_idx, code_bin_idx]
@@ -1069,11 +925,7 @@ function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, inte
         end
     end
 
-    # Exact secondary-code phase — only on the rotation path AND only when the peak
-    # clears the CFAR detection threshold. A secondary phase for a non-detected PRN is
-    # meaningless (it would despread noise), so it stays `nothing`; this also means
-    # absent PRNs in a wide search pay nothing for the estimator (it's the few detected
-    # PRNs that run it). The gate uses the same default pfa as [`is_detected`](@ref).
+    # Rotation path only, and only for a detected peak (`_passes_secondary_phase_gate`).
     secondary_code_phase = if plan.num_secondary_rotations > 1
         if _passes_secondary_phase_gate(plan, num_doppler_bins, peak_to_noise)
             _estimate_secondary_code_phase(plan, prn, samples, intermediate_frequency_hz,
@@ -1111,14 +963,10 @@ function _extract_result!(plan, scratch, prn, prn_idx, power_bins, samples, inte
     )
 end
 
-# Streamed-path counterpart of `_extract_result!`: assembles an
-# AcquisitionResults from the statistics reduced on the fly by
-# `_acquire_prn_streamed!` — no power surface is read. The noise power comes
-# from the streamed per-row sums (OppositeRow: mean of the row half the grid
-# away from the peak) or per-column sums (GlobalMean); peak-neighbour cells for
-# subsample interpolation are read back from the stored buffer when available,
-# else recomputed on demand for the up-to-three columns involved
-# (`_recompute_column_power!`).
+# Sequential-path counterpart of `_extract_result!`, built from the statistics of
+# `_acquire_prn_streamed!` without a power surface. Peak-neighbour cells for
+# subsample interpolation come from `store_buf` if present, else are recomputed for
+# the up-to-three columns involved (`_recompute_column_power!`).
 function _extract_result_streamed!(plan, scratch, prn,
                                    peak_power, peak_doppler_bin, peak_col,
                                    store_buf, samples, intermediate_frequency_hz,
@@ -1130,20 +978,19 @@ function _extract_result_streamed!(plan, scratch, prn,
         _global_mean_from_colsums(scratch.col_sums_buf, num_doppler_bins,
             peak_col, samples_per_chip)
     else
-        # OppositeRow: mean of the Doppler row exactly half the search grid away
-        # from the peak — noise-only by construction (see est_signal_noise_power).
+        # OppositeRow: mean of the row half the grid away from the peak, noise-only
+        # by construction (see `est_signal_noise_power`).
         opp_row = mod(peak_doppler_bin - 1 + num_doppler_bins ÷ 2, num_doppler_bins) + 1
         scratch.row_sums_buf[opp_row] / Float32(num_cp_cols)
     end
     signal_power = peak_power - noise_power
 
     peak_to_noise = (signal_power + noise_power) / noise_power
-    # See the first call site for why this is the coherent integration time.
+    # Coherent integration time: see `_extract_result!`.
     coherent_integration_time = plan.num_coherently_integrated_code_periods * code_period
     cn0 = dBHz(signal_power / noise_power / coherent_integration_time)
 
-    # Decode the effective-cp-axis peak column into (cp_within, rotation) — see
-    # `_extract_result!` for the layout.
+    # Column layout: see `_extract_result!`.
     samples_per_code = plan.samples_per_code
     rotation_block = (peak_col - 1) ÷ samples_per_code
     scrambled_col = (peak_col - 1) % samples_per_code
@@ -1153,14 +1000,10 @@ function _extract_result_streamed!(plan, scratch, prn,
     doppler = plan.doppler_bins[peak_doppler_bin]
 
     if subsample_interpolation
-        # Neighbouring columns must stay within the SAME rotation block
-        # (different blocks correspond to different secondary-code hypotheses
-        # and aren't physically adjacent in cp).
+        # Same rotation block and Doppler edge-row rules as `_extract_result!`.
         num_code_bins = samples_per_code
         col_left  = mod(scrambled_col - 1, num_code_bins) + rotation_block * samples_per_code
         col_right = mod(scrambled_col + 1, num_code_bins) + rotation_block * samples_per_code
-        # A peak on the edge row of a stitched grid has no Doppler neighbour
-        # beyond it, so only its code phase is interpolated.
         dop_row_left, dop_row_right = _doppler_neighbour_rows(plan, peak_doppler_bin)
         interpolate_doppler = dop_row_left != 0 && dop_row_right != 0
         local power_left::Float32, power_right::Float32
@@ -1173,8 +1016,8 @@ function _extract_result_streamed!(plan, scratch, prn,
                 dop_right = store_buf[dop_row_right, peak_col]
             end
         else
-            # Each neighbour is read from the Doppler pass that produced it: the
-            # Doppler neighbours of a pass's edge row live in the adjacent pass.
+            # Read each neighbour from its own pass: an edge row's Doppler
+            # neighbour lives in the adjacent pass.
             col_power = scratch.col_power_buf
             peak_pass, peak_pass_row = _doppler_row_to_pass(plan, peak_doppler_bin)
             if interpolate_doppler
@@ -1202,7 +1045,7 @@ function _extract_result_streamed!(plan, scratch, prn,
         end
     end
 
-    # Exact secondary-code phase — same gate and estimator as `_extract_result!`.
+    # As in `_extract_result!`.
     secondary_code_phase = if plan.num_secondary_rotations > 1
         if _passes_secondary_phase_gate(plan, num_doppler_bins, peak_to_noise)
             _estimate_secondary_code_phase(plan, prn, samples, intermediate_frequency_hz,
@@ -1237,7 +1080,7 @@ end
 """
     acquire!(plan::AcquisitionPlan, samples, prn::Integer; kwargs...) -> AcquisitionResults
 
-Single-PRN convenience method. Calls the multi-PRN `acquire!` and returns the single result.
+Single-PRN method of [`acquire!`](@ref); returns one [`AcquisitionResults`](@ref).
 """
 function acquire!(
     plan::AcquisitionPlan,
@@ -1263,35 +1106,31 @@ Convenience wrapper: calls [`plan_acquire`](@ref) then [`acquire!`](@ref).
   - `sampling_frequency`: Sampling frequency
   - `prns`: PRN numbers to search
 
-# Keyword Arguments forwarded to `plan_acquire`:
+# Keyword Arguments forwarded to `plan_acquire`
+
+See [`plan_acquire`](@ref) for details.
 
   - `min_doppler_coverage`: Minimum one-sided Doppler coverage (default: `7000Hz`)
   - `num_coherently_integrated_code_periods`: Code periods per coherent block (default: `1`)
   - `bit_edge_search_steps`: Bit edge search positions (default: `1`)
   - `num_noncoherent_integrations`: Non-coherent integration steps (default: `1`)
-  - `use_secondary_code`: enable the secondary-code rotation search (default: `true`).
-    Requires `num_coherently_integrated_code_periods` to be a whole multiple of the
-    PRNs' secondary-code length `L = get_secondary_code_length(signal, prn)`, which
-    must be the same for all `prns`; a partial period is rejected to avoid the ±Doppler sign
-    ambiguity (issue #68). See [`plan_acquire`](@ref).
-  - `fft_flag`: FFT planning flag, accepted for compatibility and ignored
-    (default: `FFTL.MEASURE`)
-  - `max_doppler_passes`: largest number of narrow Doppler passes the search may be
-    split into for sparse divisors or in-window code-Doppler compensation
-    (default: `nothing`, automatic selection; `1` uses an uncompensated single
-    grid). See [`plan_acquire`](@ref).
+  - `use_secondary_code`: Secondary-code rotation search (default: `true`)
+  - `max_secondary_code_rotations`: Cap on the rotation-search size (default: `32`)
+  - `fft_flag`: Accepted for compatibility and ignored (default: `FFTL.MEASURE`)
+  - `max_doppler_passes`: Maximum number of Doppler passes (default: `nothing`,
+    automatic)
 
-# Keyword Arguments forwarded to `acquire!`:
+# Keyword Arguments forwarded to `acquire!`
+
+See [`acquire!`](@ref) for details.
 
   - `intermediate_frequency`: Intermediate frequency (default: `0.0Hz`)
-  - `subsample_interpolation`: Enable parabolic interpolation (default: `false`)
-  - `store_power_bins`: Retain the full correlation power surface in each result
-    for plotting (default: `false`)
+  - `subsample_interpolation`: Parabolic interpolation (default: `false`)
+  - `store_power_bins`: Keep the power surface in each result (default: `false`)
 
 # Returns
 
-`Vector{AcquisitionResults}`, one per PRN. Use [`acquire_stream`](@ref) to consume
-each result as soon as its own PRN finishes instead.
+`Vector{AcquisitionResults}`, one per PRN; [`acquire_stream`](@ref) streams them.
 
 # See also
 
@@ -1334,8 +1173,7 @@ end
 """
     acquire_stream(signal, samples, sampling_frequency, prns; kwargs...) -> Channel{AcquisitionResults}
 
-Convenience wrapper: calls [`plan_acquire`](@ref) then [`acquire_stream!`](@ref), so
-each result can be consumed as soon as its own PRN is finished:
+Convenience wrapper: calls [`plan_acquire`](@ref) then [`acquire_stream!`](@ref).
 
 ```julia
 for result in acquire_stream(signal, samples, sampling_frequency, 1:32; intermediate_frequency)
@@ -1343,13 +1181,11 @@ for result in acquire_stream(signal, samples, sampling_frequency, 1:32; intermed
 end
 ```
 
-Takes the same keyword arguments as [`acquire`](@ref), plus `buffer_size` (see
-[`acquire_stream!`](@ref)). The channel is closed when the last PRN has been published,
-or with the exception if the search fails.
+Takes the keyword arguments of [`acquire`](@ref) (same defaults) plus `buffer_size`
+(default: `length(prns)`, see [`acquire_stream!`](@ref)).
 
-Planning happens before the channel is returned, so its cost is paid by the caller, not
-by the first result. When acquiring repeatedly, hoist the plan out with
-[`plan_acquire`](@ref) and use [`acquire_stream!`](@ref).
+Planning happens before the channel is returned. When acquiring repeatedly, hoist the
+plan out with [`plan_acquire`](@ref) and use [`acquire_stream!`](@ref).
 
 # See also
 
@@ -1393,8 +1229,8 @@ end
 """
     acquire_stream(f::Function, signal, samples, sampling_frequency, prns; kwargs...)
 
-Scoped form of [`acquire_stream`](@ref): plans, streams, runs `f(results)` and shuts
-the search down when `f` returns — however it returns.
+Scoped form of [`acquire_stream`](@ref): runs `f(results)` and stops the search when
+`f` returns, however it returns.
 
 ```julia
 acquire_stream(signal, samples, sampling_frequency, 1:32; intermediate_frequency) do results
@@ -1404,8 +1240,8 @@ acquire_stream(signal, samples, sampling_frequency, 1:32; intermediate_frequency
 end
 ```
 
-Prefer this over the channel-returning form whenever the consumer may stop early; see
-the `do`-block [`acquire_stream!`](@ref) for why. Returns whatever `f` returns.
+Prefer this whenever the consumer may stop early (see [`acquire_stream!`](@ref)).
+Returns whatever `f` returns.
 
 # See also
 
@@ -1450,7 +1286,7 @@ end
 """
     acquire(signal, samples, sampling_frequency, prn::Integer; kwargs...) -> AcquisitionResults
 
-Single-PRN convenience method. Returns a single [`AcquisitionResults`](@ref).
+Single-PRN method of [`acquire`](@ref); returns one [`AcquisitionResults`](@ref).
 """
 function acquire(
     signal::AbstractGNSSSignal,

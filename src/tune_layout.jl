@@ -1,5 +1,5 @@
-# Opt-in plan-time layout measurements. The model shortlists candidates; the
-# production acquire! pipeline determines the final choice on this machine.
+# Opt-in plan-time layout tuning: the cost model shortlists, timed `acquire!` runs
+# on this machine decide.
 const _LAYOUT_TUNING_CANDIDATES = 3
 const _LAYOUT_TUNING_MIN_GAIN = 0.95
 
@@ -42,9 +42,8 @@ end
 
 function _measure_plan_pair(incumbent::AcquisitionPlan, challenger::AcquisitionPlan,
                             samples, prns, intermediate_frequency)
-    # Compile and touch buffers before timing. Alternate the order to reduce
-    # bias from changes in host load. Timings include preparation and the full
-    # requested PRN batch, including task scheduling and result extraction.
+    # Warm up first; alternate the order against host-load drift. Timings cover the
+    # whole `acquire!` call for the requested PRNs.
     acquire!(incumbent, samples, prns; intermediate_frequency)
     acquire!(challenger, samples, prns; intermediate_frequency)
     GC.gc(false)
@@ -63,8 +62,7 @@ function _measure_plan_pair(incumbent::AcquisitionPlan, challenger::AcquisitionP
                 challenger_ns = min(challenger_ns, elapsed)
             end
         end
-        # Expensive searches need fewer repetitions. Always take at least two
-        # samples per layout; cheap searches get five.
+        # At least two rounds; five for cheap searches.
         round >= 2 && elapsed_ns >= 20_000_000 && break
     end
     return incumbent_ns, challenger_ns

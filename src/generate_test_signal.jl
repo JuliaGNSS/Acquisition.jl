@@ -1,16 +1,15 @@
 """
     generate_test_signal(signal, prn; kwargs...) -> NamedTuple
 
-Generate a synthetic noisy GNSS signal. Useful for testing acquisition and
-demonstrating the API. Not exported, as it is test tooling rather than part of a
-receiver: write `Acquisition.generate_test_signal`.
+Generate a synthetic noisy GNSS signal for tests and examples. Not exported (test
+tooling): write `Acquisition.generate_test_signal`.
 
 Returns a NamedTuple with fields: `samples`, `code`, `carrier`, `num_samples`,
 `carrier_doppler`, `code_phase`, `sampling_frequency`, `intermediate_frequency`, `cn0`, `prn`.
 
 # Keywords
 - `seed=2345`: Random seed for reproducibility
-- `num_samples=60000`: Number of signal samples
+- `num_samples=120000`: Number of signal samples
 - `carrier_doppler=1234Hz`: Carrier Doppler frequency
 - `code_phase=110.613261`: True code phase in chips
 - `sampling_frequency=15e6Hz - 1Hz`: Sampling frequency

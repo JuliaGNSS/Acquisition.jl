@@ -1,23 +1,17 @@
-# src/sign_search_null.jl
-#
-# CFAR null distribution of a power surface whose cells are the MAX over several
-# sign hypotheses (bit polarities, bit-edge alignments) — the surface every
-# sign search produces. `cfar_threshold(pfa, num_cells; …)` assumes each cell is
-# one exponential power (χ²(2)) per non-coherent step; a max over K correlated
-# hypotheses has a higher mean, which the noise estimate absorbs, and a much
-# lighter tail RELATIVE to that mean, so the Gamma threshold is far too high
-# (measured: realised Pfa 0% at a nominal 10% for 5 bit-edge hypotheses).
+# CFAR null distribution of a sign-search surface, whose cells are the max over K
+# correlated sign hypotheses. Relative to its (noise-estimated) mean that max has a
+# much lighter tail than the χ²(2) per step `cfar_threshold(pfa, num_cells; …)`
+# assumes, so the Gamma threshold is far too high (measured: realised Pfa 0% at a
+# nominal 10% for 5 bit-edge hypotheses).
 
 """
     SignSearchNull
 
-Null (noise-only) distribution of the test statistic `peak_to_noise_ratio` for
-one search cell when the cell's power is the maximum over `num_hypotheses`
-correlated sign hypotheses, summed over `num_noncoherent_integrations` steps.
-Built by `plan_acquire` and carried by every [`AcquisitionResults`](@ref) of
-that plan; [`cfar_threshold`](@ref) reads its tail. Not exported, and only
-`plan_acquire` constructs it; its fields tabulate `log P(peak_to_noise_ratio > pnr)`
-on an increasing `pnr` grid.
+Null distribution of `peak_to_noise_ratio` for a cell that is the maximum over
+`num_hypotheses` correlated sign hypotheses, summed over `num_noncoherent_integrations`
+steps. Built only by `plan_acquire`, carried by its [`AcquisitionResults`](@ref) and
+read by [`cfar_threshold`](@ref). Not exported. Tabulates
+`log P(peak_to_noise_ratio > pnr)` on an increasing `pnr` grid.
 """
 struct SignSearchNull
     num_hypotheses::Int
@@ -41,11 +35,10 @@ function _threshold(null::SignSearchNull, pfa_cell::Float64)
     return pnr[i-1] + (target - ls[i-1]) / slope
 end
 
-# Per-row signs (`num_doppler_bins × K`) of the K sign hypotheses one cell is
-# maximised over — rotation 0's bit polarities at every bit-edge alignment
-# — for a code-phase column whose first code-period boundary is row `off`,
-# built with the kernel's own sign construction (`_fill_hypothesis_signs!`).
-# Rotations are not included: each rotation has its own cell (`get_num_cells`).
+# Per-row signs (`num_doppler_bins × K`) of the K hypotheses one cell is maximised
+# over (rotation 0's bit polarities at every alignment) for column offset `off`, via
+# the kernel's `_fill_hypothesis_signs!`. Each rotation has its own cell
+# (`get_num_cells`).
 function _hypothesis_signs(patterns::Matrix{Float32}, layout::SignSearchLayout, off::Int)
     num_doppler_bins = layout.num_coh * layout.num_blocks
     signs = Matrix{Float32}(undef, num_doppler_bins, _num_sign_hypotheses(layout))
@@ -61,11 +54,10 @@ function _hypothesis_signs(patterns::Matrix{Float32}, layout::SignSearchLayout, 
     return signs
 end
 
-# Column offsets the null model averages over: the kernel's per-column offset
-# `off` (`_tile_row_offsets`) takes every value in `0:num_blocks-1` equally
-# often, and moves the partial segments at both window ends, so the hypotheses'
-# correlation differs slightly from column to column (thresholds within ~1%).
-# A few evenly spaced offsets represent that spread.
+# A few evenly spaced column offsets for the null model. The kernel's `off`
+# (`_tile_row_offsets`) takes every value in `0:num_blocks-1` equally often and moves
+# the partial segments, changing the hypotheses' correlation slightly (thresholds
+# within ~1%).
 _null_model_offsets(num_blocks::Int; max_offsets::Int = 4) =
     unique(round.(Int, (0:min(max_offsets, num_blocks)-1) .* (num_blocks / min(max_offsets, num_blocks))))
 

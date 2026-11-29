@@ -35,15 +35,13 @@ Results from GNSS signal acquisition for a single PRN.
   - `sampling_frequency`: Sampling frequency of the signal
   - `carrier_doppler`: Estimated carrier Doppler frequency
   - `code_phase::Float64`: Estimated code phase in chips
-  - `secondary_code_phase::Union{Int,Nothing}`: Secondary-code phase index — the
-    secondary-code chip the start of the coherent window aligned to, in
-    `0:get_secondary_code_length(signal, prn)-1`. Estimated exactly by despreading the
-    per-period prompt correlations at the recovered `(carrier_doppler, code_phase)`.
+  - `secondary_code_phase::Union{Int,Nothing}`: Secondary-code chip the start of the
+    coherent window aligned to, in `0:get_secondary_code_length(signal, prn)-1`, found by
+    despreading the per-period prompt correlations at the recovered
+    `(carrier_doppler, code_phase)`. Seeds a tracking loop's secondary-code alignment.
     `nothing` when no rotation search ran (no secondary code for the PRN, as for a BeiDou
     GEO satellite; `use_secondary_code = false`; or
-    `num_coherently_integrated_code_periods == 1`) or when the peak does not clear the
-    CFAR detection threshold (a non-detected peak has no meaningful secondary phase).
-    Useful for seeding a tracking loop's secondary-code alignment.
+    `num_coherently_integrated_code_periods == 1`) or when the peak is not detected.
   - `cn0`: Carrier-to-noise density ratio, in `dBHz`
   - `noise_power::T`: Estimated noise power
   - `peak_to_noise_ratio::T`: Ratio of peak correlation power to estimated noise power
@@ -51,9 +49,8 @@ Results from GNSS signal acquisition for a single PRN.
     if a satellite is present.
   - `num_noncoherent_integrations::Int`: Number of non-coherent integrations performed
   - `power_bins::Union{Matrix{T}, Nothing}`: Correlation power over Doppler × code phase
-    (for plotting). Only populated when `acquire!` was called with
-    `store_power_bins = true`; `nothing` otherwise — by default the pipeline
-    streams the reduction and never materialises this surface.
+    (for plotting) when `acquire!` was called with `store_power_bins = true`; `nothing`
+    otherwise, since the pipeline streams the reduction.
   - `doppler_bins`: Doppler bins searched (their centre frequencies)
   - `num_blocks::Int`: FM-DBZP number of blocks per code period
   - `block_size::Int`: FM-DBZP samples per block
@@ -100,13 +97,6 @@ struct AcquisitionResults{S<:AbstractGNSSSignal,T,D<:AbstractRange}
     sampling_frequency::typeof(1.0Hz)
     carrier_doppler::typeof(1.0Hz)
     code_phase::Float64
-    # Secondary-code phase index (which secondary-code chip the start of the
-    # coherent integration window aligned to) recovered by the secondary-code
-    # rotation search. `nothing` when no rotation search ran — i.e. the PRN
-    # has no secondary code, `use_secondary_code = false`, or
-    # `num_coherently_integrated_code_periods == 1`. When populated it is an
-    # integer in `0:get_secondary_code_length(signal, prn)-1`, suitable for seeding a
-    # tracking loop's secondary-code alignment.
     secondary_code_phase::Union{Int, Nothing}
     cn0::typeof(1.0dBHz)
     noise_power::T
@@ -116,21 +106,11 @@ struct AcquisitionResults{S<:AbstractGNSSSignal,T,D<:AbstractRange}
     doppler_bins::D
     num_blocks::Int
     block_size::Int
-    # Number of secondary-code rotation hypotheses searched per (Doppler, code
-    # phase) cell. `1` on every non-rotation path; `get_secondary_code_length(signal, prn)`
-    # when the secondary-code rotation search is active. The peak is taken over the
-    # expanded `num_doppler_bins × (samples_per_code × num_secondary_rotations)`
-    # surface, so this factor is part of the CFAR cell count (see `get_num_cells`).
     num_secondary_rotations::Int
-    # Null distribution of `peak_to_noise_ratio` for a cell that is the max over
-    # several sign hypotheses (see `SignSearchNull`); `nothing` for one hypothesis.
     sign_search_null::Union{SignSearchNull,Nothing}
 end
 
-# Keyword constructor for results not produced by `acquire!` (test fakes,
-# replayed detections). The fields that describe the search default to a
-# single-hypothesis search over one code period, so a caller names only what
-# it cares about and keeps compiling when a field is added.
+# Keyword constructor; see the `AcquisitionResults` docstring.
 function AcquisitionResults(;
     signal::AbstractGNSSSignal,
     prn::Integer,
@@ -163,12 +143,9 @@ end
 Return the number of search cells in the acquisition result. This is the `num_cells`
 argument expected by [`cfar_threshold`](@ref).
 
-The base grid is Doppler bins × code phases (`num_blocks * block_size == samples_per_code`).
-On the secondary-code rotation-search path the peak is taken over an expanded surface that
-carries `num_secondary_rotations` independent code-phase hypotheses per cell, so the count
-is multiplied by `num_secondary_rotations` (`1` on every non-rotation path). Omitting this
-factor understates the cell count `num_secondary_rotations`-fold, which sets the CFAR
-threshold too low and inflates the realised false-alarm rate (issue #70).
+Counts Doppler bins × code phases (`num_blocks * block_size == samples_per_code`) ×
+`num_secondary_rotations`: the rotation search takes its peak over that many independent
+hypotheses per cell, and leaving the factor out sets the CFAR threshold too low (#70).
 """
 get_num_cells(result::AcquisitionResults) =
     length(result.doppler_bins) * result.num_blocks * result.block_size *
@@ -178,9 +155,7 @@ get_num_cells(result::AcquisitionResults) =
     is_detected(result::AcquisitionResults; pfa=0.01) -> Bool
 
 Return `true` if the satellite signal is detected at the given probability of false alarm.
-Compares `result.peak_to_noise_ratio` against [`cfar_threshold`](@ref)`(result; pfa)`,
-which uses the number of search cells, the non-coherent integrations and, after a
-sign search, the null distribution stored in the result.
+Compares `result.peak_to_noise_ratio` against [`cfar_threshold`](@ref)`(result; pfa)`.
 """
 is_detected(result::AcquisitionResults; pfa = 0.01) =
     result.peak_to_noise_ratio > cfar_threshold(result; pfa)
@@ -218,8 +193,7 @@ function Base.show(
         TextHighlighter((_, i, j) -> j == 2 && !detected[i], foreground = :red),
     ] : TextHighlighter[]
 
-    # Show every column and every channel rather than letting pretty_table crop
-    # to the display and emit a "N columns/rows omitted" summary.
+    # Show every column and channel instead of cropping to the display.
     pretty_table(
         io,
         data;

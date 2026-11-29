@@ -1,40 +1,29 @@
-# src/doppler_passes.jl
+# Doppler search layout: FM-DBZP blocks per code period, and one wide grid or
+# several narrow passes (#101).
 #
-# Doppler search layout: how many FM-DBZP blocks per code period, and whether
-# the Doppler range is covered by one wide FM-DBZP grid or by several narrow
-# passes (issue #101).
+# One pass with `num_blocks` blocks per code period covers `num_blocks × bin_width`
+# of Doppler (`bin_width = fs / samples_per_code`), and `num_blocks` must divide
+# `samples_per_code`. With sparse divisors (1.542 MHz → 1542 = 2·3·257) ±7 kHz forces
+# 257 blocks, i.e. 257 Doppler bins with 6-sample blocks.
 #
-# One FM-DBZP pass with `num_blocks` blocks per code period covers
-# `num_blocks × bin_width` of Doppler (`bin_width = fs / samples_per_code`), and
-# `num_blocks` must divide `samples_per_code`. When `samples_per_code` has
-# sparse divisors (1.542 MHz → 1542 = 2·3·257) the smallest admissible divisor
-# can sit far above what the coverage needs: ±7 kHz forces 257 blocks, i.e. 257
-# Doppler bins with 6-sample blocks.
-#
-# Instead, a small divisor `B` can cover the range in `P` passes. Pass `k`
-# downconverts with `intermediate_frequency + f_k`, which moves the band centred at `f_k`
-# to 0, and runs the unchanged FM-DBZP pipeline with `B` blocks. It keeps the
-# `K` bins nearest its centre, and the passes' kept bins tile one uniform
-# Doppler grid of `P × K` bins:
+# Instead, a small divisor `B` covers the range in `P` passes. Pass `k` downconverts
+# with `intermediate_frequency + f_k`, runs the unchanged FM-DBZP pipeline with `B`
+# blocks and keeps the `K` bins nearest its centre; the kept bins tile one uniform
+# grid of `P × K` bins:
 #
 #     global bin j  (frequency j·spacing, j = -(n÷2) .. n-1-n÷2, n = P·K)
 #     pass k keeps j ∈ j0 + k·K .. j0 + k·K + K-1                 (j0 = -(n÷2))
 #     pass k is centred on bin c_k = j0 + k·K + K÷2, i.e. f_k = c_k · spacing
 #
-# so its kept bins sit at local offsets -(K÷2) .. K-1-K÷2 — exactly the bins a
-# single pass of `M = N_coh · B` bins has around 0 (its fftshifted grid spans
-# -(M÷2) .. M-1-M÷2). With `P = 1` and `K = M`, `c_0 = 0` and this reduces to
-# the classic single-grid search.
+# so its kept bins sit at local offsets -(K÷2) .. K-1-K÷2 of its fftshifted
+# `M = N_coh · B`-bin grid. `P = 1`, `K = M` is the classic single-grid search.
 #
-# Why trim to K < M? FM-DBZP correlates per block, so a Doppler `f` away from
-# the pass centre loses `|sinc(f · T_block)|²` (`T_block = 1 / (B · bin_width)`):
-# measured on GPS L1 C/A within 0.05 dB of the model. At a pass edge
-# (`f = B·bin_width/2`) that is -3.9 dB for every `B`. A single-grid search at
-# a rate whose `samples_per_code` has the ideal divisor `B_min` (the smallest
-# that reaches the coverage) loses `sinc²(f_max / (B_min·bin_width))` at the
-# coverage edge — -2.9 dB for ±7 kHz at 1 ms (`B_min = 16`). The passes keep
-# only bins whose whole bin (centre ± spacing/2) stays within that same loss, so
-# no Doppler in the searched range is worse off than on a well-chosen rate.
+# Why K < M: FM-DBZP correlates per block, so a Doppler `f` off the pass centre loses
+# `|sinc(f · T_block)|²` (`T_block = 1 / (B · bin_width)`; within 0.05 dB of measured
+# on GPS L1 C/A), -3.9 dB at a pass edge for every `B`. A single grid with the ideal
+# divisor `B_min` loses `sinc²(f_max / (B_min·bin_width))` at the coverage edge
+# (-2.9 dB for ±7 kHz at 1 ms, `B_min = 16`). Passes keep only bins whose whole width
+# stays within that loss, so no searched Doppler does worse than on a well-chosen rate.
 
 struct DopplerLayout
     num_blocks::Int       # FM-DBZP blocks per code period (divides samples_per_code)
@@ -45,8 +34,7 @@ end
 # Bins of the stitched Doppler grid: `P · K`.
 _grid_bins(layout::DopplerLayout) = layout.num_passes * layout.bins_per_pass
 
-# Smallest divisor of `samples_per_code` that is >= `min_num_blocks`.
-# Returns `nothing` if no such divisor exists.
+# Smallest divisor of `samples_per_code` >= `min_num_blocks`, or `nothing`.
 function _smallest_valid_num_blocks(samples_per_code::Integer, min_num_blocks::Integer)
     for d in max(1, min_num_blocks):samples_per_code
         samples_per_code % d == 0 && return Int(d)
@@ -54,8 +42,8 @@ function _smallest_valid_num_blocks(samples_per_code::Integer, min_num_blocks::I
     nothing
 end
 
-# Smallest number of blocks a single FM-DBZP grid needs so that its half-open
-# Doppler grid reaches ±min_doppler_coverage at both ends. See `plan_acquire`.
+# Fewest blocks for a single grid's half-open Doppler range to reach
+# ±min_doppler_coverage.
 _min_num_blocks(min_doppler_coverage_hz, bin_width_hz, num_coherently_integrated_code_periods) =
     ceil(Int, 2 * min_doppler_coverage_hz / bin_width_hz +
               2 / num_coherently_integrated_code_periods)
@@ -78,22 +66,17 @@ cost    = P × (inner + doppler + prep / cld(num_prns, workers))
 w(M)    = _SMOOTH_DOPPLER_FFT_WEIGHT if M is 7-smooth, else _ROUGH_DOPPLER_FFT_WEIGHT
 ```
 
-`workers` is the number of PRNs the acquisition loop processes concurrently.
-Preparation is serial and shared by all workers, so it is amortized over the
-number of PRNs per worker, rather than over the full batch. With one worker
-this reduces to `prep / num_prns`.
+`workers` is the number of PRNs processed concurrently. `prep` (downconversion and the
+`N_coh·B` forward double-block FFTs) is serial and shared, so it is amortized over the
+PRNs per worker; it dominates for many passes over a long window at few PRNs. The
+per-call constant is the fixed overhead of a small inner transform, which dominates for
+short blocks. With code-Doppler compensation, `prep` adds
+`_CODE_DOPPLER_COST * N_coh * B * F` of phase-ramp work.
 
-The per-call constant is the fixed overhead of a small inner transform, which
-dominates when blocks are short. `prep` is the per-pass signal preparation that
-all PRNs share — downconverting the segment and its `N_coh·B` forward
-double-block FFTs — so it matters when few PRNs are searched: many passes over
-a long coherent window cost little per PRN at 32 PRNs but can dominate at one.
-The constants are a weighted least-squares fit to single-threaded 32-PRN
-`acquire!` timings over 117 layouts (GPS L1 C/A, 1.024–16.368 MHz,
-`N_coh ∈ {1, 10}`, FFTL, AMD Zen 5): median error 7%, and the cheapest layout
-by this model is within 12% of the measured fastest everywhere. Only the
-ranking matters. When code-Doppler compensation is active, an additional
-`_CODE_DOPPLER_COST * N_coh * B * F` models phase-ramp work in `prep`.
+The constants are a weighted least-squares fit to single-threaded 32-PRN `acquire!`
+timings over 117 layouts (GPS L1 C/A, 1.024–16.368 MHz, `N_coh ∈ {1, 10}`, FFTL, AMD
+Zen 5): median error 7%, and the model's cheapest layout is within 12% of the measured
+fastest everywhere. Only the ranking matters.
 """
 function _search_cost(samples_per_code::Integer, num_blocks::Integer,
                       num_coherently_integrated_code_periods::Integer, num_passes::Integer,
@@ -109,8 +92,7 @@ function _search_cost(samples_per_code::Integer, num_blocks::Integer,
         (_largest_prime_factor(M) > 7 ? _ROUGH_DOPPLER_FFT_WEIGHT : _SMOOTH_DOPPLER_FFT_WEIGHT)
     prep = num_coherently_integrated_code_periods * B * inner_fft +
            _DOWNCONVERT_COST * num_coherently_integrated_code_periods * samples_per_code
-    # Fractional-delay phase ramps touch every padded signal FFT once. This
-    # work, like the forward FFTs, is shared across PRNs in a pass.
+    # Fractional-delay phase ramps touch every padded signal FFT once, shared by PRNs.
     if compensate_code_doppler && num_passes > 1
         prep += _CODE_DOPPLER_COST * num_coherently_integrated_code_periods * B * F
     end
@@ -129,24 +111,20 @@ const _DOWNCONVERT_COST = 23.0
 # Estimated cost of a cached phase-factor load and complex multiply per FFT element.
 const _CODE_DOPPLER_COST = 6.0
 
-# A multi-pass layout replaces the single grid only when the model expects it
-# to cost at most this fraction of the single grid. Passes keep every Doppler
-# within the loss of an ideal rate's grid, but a single grid with spare blocks
-# is better than that at its edges — so a gain within the model's error is not
-# worth taking.
+# Cost fraction of the single grid below which a multi-pass layout replaces it. A
+# single grid with spare blocks loses less at its edges than passes do, so a gain
+# within the model's error is not worth taking.
 const _MULTI_PASS_MIN_GAIN = 0.9
 
-# Without code-Doppler compensation, passes are only considered when
-# `samples_per_code`'s divisors are sparse: the single grid needs at least this many times the blocks the coverage
-# asks for. That is where the divisor gap costs real time (1.542 MHz: 257 blocks
-# for 16 needed; 1.023 and 3.069 MHz: 31 for 16). Rates with a divisor closer
-# to the need (2.048 MHz at ±10 kHz: 32 for 22; 4 MHz at ±25 kHz: 80 for 52;
-# 5 MHz at ±5 kHz, 5 ms: 20 for 11; 1.5 MHz: 20 for 16) keep their single
-# grid, and with it the lower loss its spare blocks give near 0 Hz.
+# Without code-Doppler compensation, passes are considered only when the single grid
+# needs at least this many times the blocks the coverage asks for (1.542 MHz: 257 for
+# 16; 1.023 and 3.069 MHz: 31 for 16). Closer divisors (2.048 MHz at ±10 kHz: 32 for
+# 22; 4 MHz at ±25 kHz: 80 for 52; 5 MHz at ±5 kHz, 5 ms: 20 for 11; 1.5 MHz: 20 for
+# 16) keep the single grid and the lower loss its spare blocks give near 0 Hz.
 const _SPARSE_DIVISOR_MIN_EXCESS = 1.9
 
-# Maximum uncompensated drift across a coherent window, in chips. Below this
-# threshold the original pipeline is used, including for narrow L1 searches.
+# Maximum uncompensated code drift across a coherent window, in chips; below it no
+# compensation is applied, as for narrow L1 searches.
 const _MAX_CODE_DOPPLER_DRIFT = 0.1
 
 _code_doppler_compensation(coverage, ratio, N_coh, bin_width) =
@@ -158,20 +136,17 @@ _code_doppler_compensation(coverage, ratio, N_coh, bin_width) =
                            num_prns) -> Union{DopplerLayout,Nothing}
 
 Choose `num_blocks` and the pass layout for a search reaching
-`±min_doppler_coverage_hz`. The single-grid layout (smallest divisor of
-`samples_per_code` that reaches the coverage, one pass) is the default. When
-that divisor is sparse (at least `_SPARSE_DIVISOR_MIN_EXCESS` times the blocks
-the coverage needs) and passes are allowed, every smaller divisor is tried
-as a multi-pass layout that holds the sensitivity bound described at the top of
-this file; the cheapest by `_search_cost` wins, a multi-pass layout only if it
-costs at most `_MULTI_PASS_MIN_GAIN` times the single grid. Returns `nothing` if
-no layout exists (only when `samples_per_code` is smaller than the blocks the
-coverage needs). With a nonzero `chip_rate_to_center_frequency_ratio`, drift above
-`_MAX_CODE_DOPPLER_DRIFT` also enables passes at ordinary rates and constrains
-their kept width. The cheapest compensated layout wins without a speedup
-requirement. `max_doppler_passes = nothing` leaves the count to the cost model;
-an explicit integer caps it. If that cap prevents compensation, the original
-layout is retained.
+`±min_doppler_coverage_hz`. The default is one pass with the smallest divisor of
+`samples_per_code` that reaches the coverage. When that divisor is sparse (see
+`_SPARSE_DIVISOR_MIN_EXCESS`) and passes are allowed, every smaller divisor is tried as
+a multi-pass layout holding the sensitivity bound at the top of this file; it wins if
+it costs at most `_MULTI_PASS_MIN_GAIN` times the single grid by `_search_cost`.
+Code drift above `_MAX_CODE_DOPPLER_DRIFT` (nonzero
+`chip_rate_to_center_frequency_ratio`) also enables passes at ordinary rates, limits
+their kept width, and picks the cheapest compensated layout outright.
+`max_doppler_passes` caps the pass count (`nothing`: no cap); a cap that prevents
+compensation keeps the single grid. Returns `nothing` if `samples_per_code` is smaller
+than the blocks the coverage needs.
 """
 function _doppler_search_layout(samples_per_code::Integer, bin_width_hz::Real,
                                 min_doppler_coverage_hz::Real,
@@ -194,8 +169,7 @@ function _doppler_search_layout(samples_per_code::Integer, bin_width_hz::Real,
     sparse_divisors = single_num_blocks === nothing ||
         single_num_blocks >= _SPARSE_DIVISOR_MIN_EXCESS * min_num_blocks
     (sparse_divisors || compensate) || return best
-    # When code drift requires narrower passes, compare all layouts at their
-    # full cost rather than requiring a speedup over the uncompensated grid.
+    # Code drift requires narrower passes: compare layouts at full cost, no speedup.
     fallback = best
     compensate && (best = nothing)
     best_cost = best === nothing ? Inf :
@@ -205,9 +179,8 @@ function _doppler_search_layout(samples_per_code::Integer, bin_width_hz::Real,
     # that reach ±min_doppler_coverage. `spacing = bin_width / N_coh`.
     coverage_in_bins = min_doppler_coverage_hz * N_coh / bin_width_hz
     min_grid_bins = 2 * max(0, ceil(Int, coverage_in_bins - 1e-9)) + 1
-    # Loss bound: a kept bin's far edge may sit at most `max_offset` of the
-    # pass's block-loss scale `B · bin_width` from the pass centre — the offset
-    # of the coverage edge on an ideal rate (`min_num_blocks` blocks).
+    # Loss bound: a kept bin's far edge stays within `max_offset · B · bin_width` of
+    # the pass centre, the coverage edge's offset on an ideal rate.
     max_offset = min_doppler_coverage_hz / (min_num_blocks * bin_width_hz)
     # Local bin edges must drift by at most the tolerance over N_coh periods.
     # spacing * T_coh = 1, so the limit in bins is tolerance / ratio.
@@ -228,9 +201,8 @@ function _doppler_search_layout(samples_per_code::Integer, bin_width_hz::Real,
         num_passes = cld(min_grid_bins, max_bins_per_pass)
         num_passes <= pass_limit || continue
         layout = DopplerLayout(B, num_passes, cld(min_grid_bins, num_passes))
-        # The stitched grid (rounded up to whole passes) must not span more
-        # than the sampling frequency: beyond that the passes would search
-        # aliases of frequencies already on the grid.
+        # The stitched grid must not span more than the sampling frequency, or
+        # passes would search aliases of frequencies already on it.
         _grid_bins(layout) <= N_coh * samples_per_code || continue
         candidates !== nothing && push!(candidates, layout)
         cost = _search_cost(samples_per_code, B, N_coh, num_passes, num_prns, compensate)
@@ -243,9 +215,8 @@ function _doppler_search_layout(samples_per_code::Integer, bin_width_hz::Real,
     return best === nothing ? fallback : best
 end
 
-# Doppler grid of a layout, in Hz: `n = P·K` bins at multiples of `spacing`,
-# from `-(n÷2)·spacing`. This is the fftshifted FFT-bin order, so with one pass
-# row `r` is exactly the frequency of the Doppler FFT bin that lands there.
+# Doppler grid of a layout, in Hz: `n = P·K` bins at multiples of `spacing` from
+# `-(n÷2)·spacing`, the fftshifted FFT-bin order.
 function _doppler_grid_hz(layout::DopplerLayout, bin_width_hz::Real,
                           num_coherently_integrated_code_periods::Integer)
     spacing = bin_width_hz / num_coherently_integrated_code_periods
@@ -278,21 +249,16 @@ PassRows(num_rows::Int) = PassRows(0, num_rows, 0)
     PassRows(plan.pass_row_offset, plan.doppler_bins_per_pass,
         (pass_idx - 1) * plan.doppler_bins_per_pass)
 
-# Map a row of the stitched Doppler grid to `(pass_idx, pass_row)`: the Doppler
-# pass that produced it and its sorted row within that pass's own grid. The
-# inverse of `_pass_rows`.
+# Inverse of `_pass_rows`: stitched row → `(pass_idx, sorted row in that pass's grid)`.
 @inline function _doppler_row_to_pass(plan::AcquisitionPlan, row::Int)
     K = plan.doppler_bins_per_pass
     pass_idx = (row - 1) ÷ K + 1
     return pass_idx, plan.pass_row_offset + (row - 1) % K + 1
 end
 
-# Rows on either side of `row` in the stitched Doppler grid, for subsample
-# interpolation, or `0` where there is none. A grid that is one whole FM-DBZP
-# pass spans its full alias period, so its ends are neighbours (row 1 follows
-# the last row). A stitched or trimmed grid stops at the coverage edge: the row
-# past it is not on the grid, and wrapping would pair the edge with a Doppler
-# on the far side of the range.
+# Rows on either side of `row` for subsample interpolation, or `0` where there is
+# none. One whole untrimmed pass spans its alias period, so its ends wrap; a stitched
+# or trimmed grid stops at the coverage edge.
 @inline function _doppler_neighbour_rows(plan::AcquisitionPlan, row::Int)
     n = length(plan.doppler_bins)
     wraps = plan.num_doppler_passes == 1 && plan.doppler_bins_per_pass == plan.pass_fft_bins
