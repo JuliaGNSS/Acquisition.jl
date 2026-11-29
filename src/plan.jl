@@ -639,16 +639,10 @@ function _plan_acquire(
     # Samples per code period
     samples_per_code = ceil(Int, get_code_period(system) * sampling_freq)
 
-    # Determine data bit period in code periods (bit_period_codes)
-    data_freq = get_bit_rate(system)
-    data_freq_hz = ustrip(Hz, data_freq)
-    has_data = isfinite(data_freq_hz) && data_freq_hz > 0
-    bit_period_codes = if has_data
-        bit_samples = ceil(Int, sampling_freq / data_freq)
-        bit_samples ÷ samples_per_code
-    else
-        num_coherently_integrated_code_periods  # no constraint for pilot channels
-    end
+    # Data bit period in code periods (bit_period_codes); 0 for a pilot, which
+    # broadcasts no bits and so imposes no constraint.
+    bit_period_codes = get_code_periods_per_bit(system)
+    has_data = bit_period_codes > 0
 
     # Blocks per code period and Doppler passes (src/doppler_passes.jl).
     #
