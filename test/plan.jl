@@ -113,6 +113,70 @@ end
     @test plan_acquire(signal, sampling_frequency, [1, 6]).num_secondary_rotations == 1
 end
 
+@testset "get_num_coherently_integrated_code_periods finds the shortest accepted window" begin
+    periods = get_num_coherently_integrated_code_periods
+    # Bin spacing 1 / (N · 1 ms): sub-bit windows are free, longer ones span whole bits.
+    @test periods(GPSL1CA(), [1]) == 1
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 1000Hz) == 1
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 100Hz) == 10
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 50Hz) == 20
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 30Hz) == 40
+    # The rotation search needs whole secondary-code periods, also below a bit.
+    @test periods(GPSL5I(), 1:32; max_doppler_bin_spacing = 200Hz) == 10
+    @test periods(GPSL5I(), 1:32; max_doppler_bin_spacing = 200Hz, use_secondary_code = false) == 5
+    @test periods(GPSL5Q(), [1]; max_doppler_bin_spacing = 100Hz) == 20
+    # L1C-P's 1800-chip secondary code exceeds the rotation cap beyond one code period.
+    @test periods(GPSL1C_P(), [1]; max_doppler_bin_spacing = 100Hz) == 1
+    @test periods(GPSL1C_P(), [1]; max_doppler_bin_spacing = 50Hz) === nothing
+    @test periods(GPSL1C_P(), [1]; max_doppler_bin_spacing = 50Hz,
+        max_secondary_code_rotations = 1800) == 1800
+    @test periods(GPSL1C_P(), [1]; max_doppler_bin_spacing = 50Hz, use_secondary_code = false) == 2
+    # BeiDou GEO PRNs (D2 bits, no NH20) and the others share no window but each have one;
+    # no PRNs stand for the signal's own, the others'.
+    @test periods(BeiDouB1I(), 1:63; max_doppler_bin_spacing = 50Hz) === nothing
+    @test periods(BeiDouB1I(), [1, 59]; max_doppler_bin_spacing = 300Hz) == 4
+    @test periods(BeiDouB1I(), [6, 7]; max_doppler_bin_spacing = 300Hz) == 20
+    @test periods(BeiDouB1I(), Int[]; max_doppler_bin_spacing = 300Hz) == 20
+    # bit_edge_search_steps must divide the window and the bit period.
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 500Hz, bit_edge_search_steps = 2) == 2
+    @test periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 50Hz, bit_edge_search_steps = 3) ===
+          nothing
+    @test_throws ArgumentError periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 0Hz)
+    # The plan takes the window, at a bin spacing no wider than asked for.
+    num_coherently_integrated_code_periods = periods(GPSL1CA(), [1]; max_doppler_bin_spacing = 30Hz)
+    plan = plan_acquire(GPSL1CA(), 2.048e6Hz, [1]; num_coherently_integrated_code_periods)
+    @test step(plan.doppler_bins) <= 30Hz
+end
+
+@testset "plan_acquire_groups plans the PRNs no one plan can hold apart" begin
+    plans = plan_acquire_groups(GPSL1CA(), 2.048e6Hz, 1:4; max_doppler_bin_spacing = 50Hz,
+        num_noncoherent_integrations = 2)
+    @test plans isa Tuple && length(plans) == 1
+    @test only(plans).prns == 1:4
+    @test only(plans).num_coherently_integrated_code_periods == 20
+    @test only(plans).num_noncoherent_integrations == 2
+    # BeiDou GEO PRNs get a plan of their own, in the order of each group's first PRN.
+    geo, others = plan_acquire_groups(BeiDouB1I(), 4.092e6Hz, [1, 6, 7, 59];
+        max_doppler_bin_spacing = 50Hz)
+    @test geo.prns == [1, 59] && others.prns == [6, 7]
+    @test geo.num_coherently_integrated_code_periods == 20 && geo.num_bits == 10
+    @test geo.num_secondary_rotations == 1
+    @test others.num_coherently_integrated_code_periods == 20 && others.num_bits == 1
+    @test others.num_secondary_rotations == 20
+    # At one code period, and wherever both kinds span the same bits without a rotation
+    # search, GEO and other PRNs share a plan; at different windows they cannot.
+    for (kwargs, num_periods) in (((;), (1,)), ((; max_doppler_bin_spacing = 1000Hz), (1,)),
+            ((; max_doppler_bin_spacing = 500Hz, use_secondary_code = false), (2,)),
+            ((; max_doppler_bin_spacing = 300Hz), (4, 20)))
+        plans = plan_acquire_groups(BeiDouB1I(), 4.092e6Hz, [1, 6, 7, 59]; kwargs...)
+        @test map(plan -> plan.num_coherently_integrated_code_periods, plans) == num_periods
+        @test sort(reduce(vcat, [plan.prns for plan in plans])) == [1, 6, 7, 59]
+    end
+    @test plan_acquire_groups(GPSL1CA(), 2.048e6Hz, Int[]) == ()
+    @test_throws ArgumentError plan_acquire_groups(GPSL1C_P(), 4.092e6Hz, [1];
+        max_doppler_bin_spacing = 50Hz)
+end
+
 @testset "plan_acquire stores secondary-code search configuration" begin
     # L1 C/A has no secondary code (L = 1) → rotation axis is a no-op.
     plan_l1 = plan_acquire(GPSL1CA(), 2.048e6Hz, [1];

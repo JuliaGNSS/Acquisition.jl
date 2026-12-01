@@ -8,6 +8,8 @@ acquire!
 acquire_stream
 acquire_stream!
 plan_acquire
+plan_acquire_groups
+get_num_coherently_integrated_code_periods
 cfar_threshold
 is_detected
 get_num_cells

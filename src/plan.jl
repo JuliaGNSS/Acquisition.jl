@@ -365,7 +365,8 @@ function _num_bits(signal, code_periods_per_bit, num_coherently_integrated_code_
     num_coherently_integrated_code_periods ÷ code_periods_per_bit
 end
 
-# The coherent-length rules of `plan_acquire`, shared with `coherent_code_periods`.
+# The coherent-length rules of `plan_acquire`, shared with
+# `get_num_coherently_integrated_code_periods`.
 # Returns the secondary-code length and `num_bits` (paper N_db), or an `ArgumentError`
 # naming the rule a window breaks, for the caller to throw or to skip the window.
 function _check_coherent_length(signal, prns, num_coherently_integrated_code_periods,
@@ -388,8 +389,8 @@ function _check_coherent_length(signal, prns, num_coherently_integrated_code_per
             "The PRNs have secondary codes of $(join(secondary_code_lengths, " and ")) chips " *
             "(get_secondary_code_length(signal, prn); BeiDou GEO satellites carry no NH20 " *
             "overlay), so one secondary-code rotation search cannot cover them. Plan the GEO " *
-            "PRNs separately, set num_coherently_integrated_code_periods = 1, or set " *
-            "use_secondary_code = false.")
+            "PRNs separately (plan_acquire_groups does), set " *
+            "num_coherently_integrated_code_periods = 1, or set use_secondary_code = false.")
     end
     # Mixed lengths only get here with the rotation search off.
     secondary_code_length = first(secondary_code_lengths)
@@ -456,7 +457,8 @@ function _check_coherent_length(signal, prns, num_coherently_integrated_code_per
             "(get_code_periods_per_bit(signal, prn); BeiDou GEO satellites broadcast D2 " *
             "bits ten times shorter than D1), so " *
             "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods " *
-            "does not span the same whole number of bits on each. Plan the GEO PRNs separately, or set " *
+            "does not span the same whole number of bits on each. Plan the GEO PRNs " *
+            "separately (plan_acquire_groups does), or set " *
             "num_coherently_integrated_code_periods <= $(minimum(code_periods_per_bit_by_prn)).")
     end
     num_bits = _num_bits(signal, first(code_periods_per_bit_by_prn),
@@ -488,7 +490,7 @@ buffers are tile-sized, so extra threads cost little memory.
 - `prns`: PRN numbers to pre-compute (e.g. `1:32`). On BeiDou B1I and B3I, a
   coherent window longer than two code periods spans a different number of bits
   on a GEO satellite (D2, 500 bit/s) than on the others (D1, 50 bit/s), so
-  plan the GEO PRNs separately there.
+  plan the GEO PRNs separately there, e.g. with [`plan_acquire_groups`](@ref).
 
 # Keyword Arguments
 
@@ -499,6 +501,8 @@ buffers are tile-sized, so extra threads cost little memory.
 - `num_coherently_integrated_code_periods`: Number of code periods per coherent
   integration block (default: `1`). Determines Doppler resolution:
   `bin_spacing = 1 / (num_coherently_integrated_code_periods × T_code)`.
+  [`get_num_coherently_integrated_code_periods`](@ref) finds the shortest accepted
+  length for a bin spacing.
 - `bit_edge_search_steps`: Number of bit-edge alignment candidates to search
   (default: `1`, disabled). Only valid for data signals and
   `num_coherently_integrated_code_periods > 1`. When the window holds at most
@@ -522,8 +526,8 @@ buffers are tile-sized, so extra threads cost little memory.
   (e.g. `10` for GPS L5I's NH10); a partial period causes a ±Doppler sign ambiguity
   (a mirror peak at `-f`; issue #68) and is rejected. `L` is per PRN: BeiDou B1I/B3I
   GEO satellites carry no NH20 (`L = 1`), and PRNs of different `L` cannot share one
-  rotation search, so plan the GEO PRNs separately. `false` opts out (no constraint,
-  less gain when a secondary code is present).
+  rotation search, so plan the GEO PRNs separately ([`plan_acquire_groups`](@ref)).
+  `false` opts out (no constraint, less gain when a secondary code is present).
 - `max_secondary_code_rotations`: cap on the secondary-code rotation-search size
   (default: `32`). `plan_acquire` errors if the PRNs' `L` exceeds this, before
   allocating buffers, so large-`L` signals (e.g. GPS L1C-P, `L = 1800`) fail fast.
@@ -619,6 +623,130 @@ function plan_acquire(
             max_doppler_passes = get(kwargs, :max_doppler_passes, nothing))
     end
     return plan
+end
+
+"""
+    get_num_coherently_integrated_code_periods(signal, prns;
+        max_doppler_bin_spacing = nothing, bit_edge_search_steps = 1,
+        use_secondary_code = true, max_secondary_code_rotations = 32) -> Union{Int,Nothing}
+
+The shortest `num_coherently_integrated_code_periods` that [`plan_acquire`](@ref)
+accepts for `signal` and `prns` with these settings and whose Doppler bin spacing,
+`1 / (num_coherently_integrated_code_periods × T_code)`, is at most
+`max_doppler_bin_spacing`; `nothing` if no length is accepted. Without
+`max_doppler_bin_spacing` it is the shortest accepted length at all, usually `1`. As in
+`plan_acquire`, an empty `prns` stands for the signal's own bit period and
+secondary-code length, which on BeiDou B1I/B3I are those of the non-GEO satellites.
+
+Rounding up to an accepted length only makes the bin spacing finer: 30 Hz on GPS L1 C/A
+needs 34 code periods and gives 40, two whole bits; 100 Hz on GPS L5Q gives 20, one
+whole NH20 period. `nothing` means the rotation search is ruled out but the spacing
+needs more than one code period: the PRNs' secondary code is longer than
+`max_secondary_code_rotations` (GPS L1C-P) or they disagree on it (BeiDou GEO PRNs next
+to the others; see [`plan_acquire_groups`](@ref)).
+
+```julia
+num_coherently_integrated_code_periods = get_num_coherently_integrated_code_periods(
+    GPSL5I(), 1:32; max_doppler_bin_spacing = 100Hz)  # 10, one NH10 period
+```
+"""
+function get_num_coherently_integrated_code_periods(
+    signal::AbstractGNSSSignal,
+    prns::AbstractVector{<:Integer};
+    max_doppler_bin_spacing = nothing,
+    bit_edge_search_steps::Int = 1,
+    use_secondary_code::Bool = true,
+    max_secondary_code_rotations::Int = 32,
+)
+    shortest = if isnothing(max_doppler_bin_spacing)
+        1
+    else
+        ustrip(Hz, max_doppler_bin_spacing) > 0 || throw(ArgumentError(
+            "max_doppler_bin_spacing must be positive, got $max_doppler_bin_spacing"))
+        # The tolerance keeps a spacing that is an exact divisor, e.g. 50 Hz on a 1 ms
+        # code, from rounding up past it.
+        max(1, ceil(Int, upreferred(1 / (max_doppler_bin_spacing * get_code_period(signal))) - 1e-9))
+    end
+    # Beyond the longest bit period the rules only ask for multiples of the bit and
+    # secondary-code periods and of bit_edge_search_steps, so one of their common
+    # multiples on from there is accepted if any length is.
+    periods = isempty(prns) ?
+        [get_code_periods_per_bit(signal), get_secondary_code_length(signal)] :
+        [f(signal, prn) for prn in prns for f in (get_code_periods_per_bit, get_secondary_code_length)]
+    longest = max(shortest, maximum(periods)) + lcm(filter(!iszero, periods)..., bit_edge_search_steps)
+    for num_coherently_integrated_code_periods in shortest:longest
+        checked = _check_coherent_length(signal, prns, num_coherently_integrated_code_periods,
+            bit_edge_search_steps, use_secondary_code, max_secondary_code_rotations)
+        checked isa ArgumentError || return num_coherently_integrated_code_periods
+    end
+    return nothing
+end
+
+"""
+    plan_acquire_groups(signal, sampling_frequency, prns; max_doppler_bin_spacing = nothing,
+        kwargs...) -> Tuple
+
+Plan `prns` in as few plans as [`plan_acquire`](@ref) allows, each with the shortest
+coherent window [`get_num_coherently_integrated_code_periods`](@ref) finds for
+`max_doppler_bin_spacing`. PRNs that differ in bit period
+(`get_code_periods_per_bit(signal, prn)`) or secondary-code length
+(`get_secondary_code_length(signal, prn)`), as BeiDou B1I/B3I GEO satellites (D2 bits,
+no NH20) do from the others, are planned apart when the window spans more than one code
+period: each group then gets the window its bits allow. Otherwise, as at a bin spacing of
+1 kHz or more on a 1 ms code, all PRNs share one plan. The plans come as a tuple, in the
+order of each group's first PRN; plans of different window lengths differ in type. No
+PRNs give no plans, `()`.
+
+The other keywords go to every `plan_acquire` call; `bit_edge_search_steps`,
+`use_secondary_code` and `max_secondary_code_rotations` also to
+`get_num_coherently_integrated_code_periods`. Throws an `ArgumentError` if a group has
+no accepted window length.
+
+```julia
+plans = plan_acquire_groups(BeiDouB1I(), 5e6Hz, 1:63; max_doppler_bin_spacing = 50Hz)
+results = reduce(vcat, [acquire!(plan, samples, plan.prns) for plan in plans])
+```
+"""
+function plan_acquire_groups(
+    signal::AbstractGNSSSignal,
+    sampling_frequency,
+    prns::AbstractVector{<:Integer};
+    max_doppler_bin_spacing = nothing,
+    bit_edge_search_steps::Int = 1,
+    use_secondary_code::Bool = true,
+    max_secondary_code_rotations::Int = 32,
+    kwargs...,
+)
+    group_key(prn) = (get_code_periods_per_bit(signal, prn), get_secondary_code_length(signal, prn))
+    groups = [filter(prn -> group_key(prn) == key, prns) for key in unique(map(group_key, prns))]
+    group_num_periods = map(groups) do group
+        num_coherently_integrated_code_periods = get_num_coherently_integrated_code_periods(
+            signal, group; max_doppler_bin_spacing, bit_edge_search_steps,
+            use_secondary_code, max_secondary_code_rotations)
+        isnothing(num_coherently_integrated_code_periods) && throw(ArgumentError(
+            "No coherent window plan_acquire accepts meets " *
+            "max_doppler_bin_spacing=$max_doppler_bin_spacing for PRNs $group of " *
+            "$(typeof(signal).name.name) (secondary code of " *
+            "$(get_secondary_code_length(signal, first(group))) chips, " *
+            "max_secondary_code_rotations=$max_secondary_code_rotations). Raise " *
+            "max_doppler_bin_spacing, raise max_secondary_code_rotations, or set " *
+            "use_secondary_code = false."))
+        num_coherently_integrated_code_periods
+    end
+    # The groups share one plan when they agree on the window and plan_acquire accepts it
+    # for all PRNs at once, as at one code period, where bit and secondary-code periods
+    # do not matter. Merging only at the groups' own window keeps each as short as it can be.
+    if length(groups) > 1 && allequal(group_num_periods) &&
+       !(_check_coherent_length(signal, prns, first(group_num_periods), bit_edge_search_steps,
+            use_secondary_code, max_secondary_code_rotations) isa ArgumentError)
+        groups, group_num_periods = [collect(prns)], group_num_periods[1:1]
+    end
+    plans = map(groups, group_num_periods) do group, num_coherently_integrated_code_periods
+        plan_acquire(signal, sampling_frequency, group;
+            num_coherently_integrated_code_periods, bit_edge_search_steps,
+            use_secondary_code, max_secondary_code_rotations, kwargs...)
+    end
+    return Tuple(plans)
 end
 
 function _plan_acquire(
