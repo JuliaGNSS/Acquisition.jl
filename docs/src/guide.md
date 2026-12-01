@@ -520,6 +520,16 @@ Unlike a classical search where you can choose any Doppler step independently of
 integration length, **FM-DBZP fixes the Doppler step at `1 / T_coh`**. To get
 finer Doppler resolution you must integrate longer.
 
+To choose the length from a target bin spacing,
+[`get_num_coherently_integrated_code_periods`](@ref) returns the shortest window
+`plan_acquire` accepts: a whole number of bits and of secondary-code periods where those
+apply, so the spacing comes out at most the target:
+
+```julia
+num_coherently_integrated_code_periods = get_num_coherently_integrated_code_periods(
+    signal, prns; max_doppler_bin_spacing = 30Hz)  # 40 on GPS L1 C/A, two whole bits
+```
+
 The total Doppler coverage is:
 
 ```
@@ -827,7 +837,13 @@ other satellites broadcast D1 every 20 ms (`get_code_periods_per_bit(signal, prn
 and carries no NH20 secondary code (`get_secondary_code_length(signal, prn) == 1`).
 A plan whose window spans more than one code period therefore needs the GEO PRNs
 planned separately — unless `use_secondary_code = false` and the window fits in one
-D2 bit; `plan_acquire` throws if they are mixed.
+D2 bit; `plan_acquire` throws if they are mixed. [`plan_acquire_groups`](@ref) splits
+the PRNs and gives each group the shortest window its bits allow:
+
+```julia
+plans = plan_acquire_groups(BeiDouB1I(), sampling_frequency, 1:63;
+    max_doppler_bin_spacing = 50Hz)  # one plan for the GEO PRNs, one for the others
+```
 
 **Pilot channels** (e.g. GPS L5-Q, Galileo E1-C): no bit constraint; set
 `num_coherently_integrated_code_periods` freely.
