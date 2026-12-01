@@ -13,6 +13,7 @@ get_num_coherently_integrated_code_periods
 cfar_threshold
 is_detected
 get_num_cells
+get_num_samples
 Acquisition.generate_test_signal
 ```
 

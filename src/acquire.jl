@@ -112,15 +112,10 @@ function _validate_acquire_inputs(plan::AcquisitionPlan, samples, prns)
     all(prn -> prn in plan.prns, prns) ||
         throw(ArgumentError("All requested PRNs must be in plan.prns. Got: $prns, available: $(plan.prns)"))
 
-    segment_length = plan.num_coherently_integrated_code_periods * plan.samples_per_code
-    num_segments = length(samples) ÷ segment_length
-
-    num_segments >= plan.num_noncoherent_integrations ||
-        throw(ArgumentError(
-            "Got $(length(samples)) samples → $num_segments full segments of $segment_length, " *
-            "but plan.num_noncoherent_integrations=$(plan.num_noncoherent_integrations). " *
-            "Provide more samples."))
-    return segment_length
+    length(samples) >= get_num_samples(plan) || throw(ArgumentError(
+        "The search reads get_num_samples(plan) = $(get_num_samples(plan)) samples, got " *
+        "$(length(samples))."))
+    return plan.num_coherently_integrated_code_periods * plan.samples_per_code
 end
 
 # The search itself. `results_channel === nothing` is the batch API; otherwise each

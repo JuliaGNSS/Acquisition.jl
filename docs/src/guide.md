@@ -165,6 +165,8 @@ plan = plan_acquire(signal, sampling_frequency, collect(1:3))
 results = acquire!(plan, samples, 1:3; intermediate_frequency)
 ```
 
+The search reads [`get_num_samples`](@ref)`(plan)` samples; size sample buffers from it.
+
 ### Avoiding first-call latency
 
 The search is compiled for each plan *shape* — signal, sampling frequency,

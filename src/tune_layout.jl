@@ -73,10 +73,8 @@ function _tune_acquisition_plan(plan::AcquisitionPlan, prns, intermediate_freque
     candidates = _tuning_layouts(plan, length(prns), min_doppler_coverage,
         max_doppler_passes)
     isempty(candidates) && return plan
-    n = plan.num_coherently_integrated_code_periods * plan.samples_per_code *
-        plan.num_noncoherent_integrations
     # A private RNG keeps planning from changing the caller's random stream.
-    samples = randn(Xoshiro(0x107), ComplexF32, n)
+    samples = randn(Xoshiro(0x107), ComplexF32, get_num_samples(plan))
     measure_pair(a, b) = _measure_plan_pair(a, b, samples, prns, intermediate_frequency)
     best = _select_measured_plan(plan, candidates, build, measure_pair)
     fill!(best.signal_block_ffts, 0f0)
