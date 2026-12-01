@@ -387,7 +387,8 @@ buffers are tile-sized, so extra threads cost little memory.
 - `prns`: PRN numbers to pre-compute (e.g. `1:32`). On BeiDou B1I and B3I, a
   coherent window longer than two code periods spans a different number of bits
   on a GEO satellite (D2, 500 bit/s) than on the others (D1, 50 bit/s), so
-  plan the GEO PRNs separately there.
+  plan the GEO PRNs separately there. An empty `prns` gives a plan that searches
+  nothing, checked against the signal's own bit period and secondary-code length.
 
 # Keyword Arguments
 
@@ -792,13 +793,14 @@ function _plan_acquire(
     acq_results_buf = Vector{typeof(dummy_result)}(undef, length(prns))
 
     # ±1 sign patterns per PRN; PRN-independent ones (no rotation, or a shared
-    # secondary code) are built once and aliased under every key.
+    # secondary code) are built once and aliased under every key. A plan for no PRNs
+    # needs none, nor the null model below, which only serves the PRNs' results.
     sign_patterns_by_prn = Dict{Int,Matrix{Float32}}()
     if sign_search_path_active
         secondary_code_obj = use_secondary_code ? get_secondary_code(signal) : nothing
         prn_independent = !rotation_search_active ||
                           !(secondary_code_obj isa GNSSSignals.PerPRNSecondaryCode)
-        if prn_independent
+        if prn_independent && !isempty(prns)
             shared = sign_patterns(secondary_code_obj, first(prns), 1,
                                    num_secondary_rotations,
                                    num_coherently_integrated_code_periods,
@@ -818,7 +820,8 @@ function _plan_acquire(
     # Built from rotation 0 of the first PRN: a secondary code multiplies all
     # hypotheses of a rotation alike, so their correlation — all the null model
     # depends on — is the same for every rotation and PRN.
-    sign_search_null = if hypotheses_per_rotation > 1 && sign_search_path_active
+    sign_search_null = if hypotheses_per_rotation > 1 && sign_search_path_active &&
+                          !isempty(prns)
         _sign_search_null(sign_patterns_by_prn[first(prns)], sign_layout,
             num_noncoherent_integrations)
     else
