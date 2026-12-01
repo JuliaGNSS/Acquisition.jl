@@ -267,6 +267,16 @@ end
 # the kernels directly.
 _default_scratch(plan::AcquisitionPlan) = plan.thread_scratch[1]
 
+"""
+    get_num_samples(plan::AcquisitionPlan) -> Int
+
+The number of samples a search with `plan` reads: `num_noncoherent_integrations`
+coherent windows of `num_coherently_integrated_code_periods` code periods each. Pass
+[`acquire!`](@ref) at least this many; size a sample buffer from it.
+"""
+get_num_samples(plan::AcquisitionPlan) = plan.num_noncoherent_integrations *
+    plan.num_coherently_integrated_code_periods * plan.samples_per_code
+
 # Claim an exclusive scratch slot. Returns `(scratch, slot)`; the caller MUST return
 # the slot via `_release_scratch!` (try/finally).
 #
@@ -516,7 +526,7 @@ buffers are tile-sized, so extra threads cost little memory.
   between.
 - `num_noncoherent_integrations`: Number of successive non-coherent integration
   steps (default: `1`). The samples passed to `acquire!` must contain at least
-  `num_noncoherent_integrations` full segments.
+  `num_noncoherent_integrations` full segments, [`get_num_samples`](@ref) in all.
 - `use_secondary_code`: enable the secondary-code rotation search (default: `true`).
   When the PRNs carry a secondary code of length
   `L = get_secondary_code_length(signal, prn) > 1` and
@@ -702,8 +712,13 @@ The other keywords go to every `plan_acquire` call; `bit_edge_search_steps`,
 `get_num_coherently_integrated_code_periods`. Throws an `ArgumentError` if a group has
 no accepted window length.
 
+The plans' windows can differ in length, so they read different numbers of samples. One
+buffer serves them all if it holds `maximum(get_num_samples, plans)`
+([`get_num_samples`](@ref)); `acquire!` reads from its start:
+
 ```julia
-plans = plan_acquire_groups(BeiDouB1I(), 5e6Hz, 1:63; max_doppler_bin_spacing = 50Hz)
+plans = plan_acquire_groups(BeiDouB1I(), 5e6Hz, 1:63; max_doppler_bin_spacing = 300Hz)
+num_samples = maximum(get_num_samples, plans)  # the non-GEO plan's 20 ms, not the GEO plan's 4 ms
 results = reduce(vcat, [acquire!(plan, samples, plan.prns) for plan in plans])
 ```
 """

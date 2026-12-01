@@ -177,6 +177,21 @@ end
         max_doppler_bin_spacing = 50Hz)
 end
 
+@testset "get_num_samples is what acquire! reads" begin
+    plan = plan_acquire(GPSL1CA(), 5e6Hz, [1];
+        num_coherently_integrated_code_periods = 2, num_noncoherent_integrations = 3)
+    @test get_num_samples(plan) == 3 * 2 * 5000
+    samples = zeros(ComplexF32, get_num_samples(plan))
+    @test_throws ArgumentError acquire!(plan, samples[1:end-1], [1])
+    @test only(acquire!(plan, samples, [1])).prn == 1
+    # One buffer of the longest plan's samples serves plans of different windows.
+    plans = plan_acquire_groups(BeiDouB1I(), 4.092e6Hz, [1, 6];
+        max_doppler_bin_spacing = 300Hz)
+    @test map(get_num_samples, plans) == (4 * 4092, 20 * 4092)
+    samples = zeros(ComplexF32, maximum(get_num_samples, plans))
+    @test [only(acquire!(plan, samples, plan.prns)).prn for plan in plans] == [1, 6]
+end
+
 @testset "plan_acquire stores secondary-code search configuration" begin
     # L1 C/A has no secondary code (L = 1) → rotation axis is a no-op.
     plan_l1 = plan_acquire(GPSL1CA(), 2.048e6Hz, [1];

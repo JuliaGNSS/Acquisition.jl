@@ -23,6 +23,7 @@ export acquire,
     GlobalMeanNoiseEstimator,
     cfar_threshold,
     get_num_cells,
+    get_num_samples,
     is_detected
 
 """
