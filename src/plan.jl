@@ -340,28 +340,129 @@ end
 # transition, searched at `bit_edge_search_steps` evenly spaced code-period
 # boundaries (`_edge_alignment`), so the step count must divide the window. A longer
 # window must span whole bits for a consistent FM-DBZP sub-block structure, and the
-# step count must divide the bit period.
+# step count must divide the bit period. Returns an `ArgumentError` for a window that
+# breaks a rule.
 function _num_bits(signal, code_periods_per_bit, num_coherently_integrated_code_periods,
                    bit_edge_search_steps)
     if code_periods_per_bit == 0
-        bit_edge_search_steps == 1 || throw(ArgumentError(
+        bit_edge_search_steps == 1 || return ArgumentError(
             "bit_edge_search_steps must be 1 for $(typeof(signal).name.name), a pilot, which broadcasts no bits, " *
-            "got $bit_edge_search_steps."))
+            "got $bit_edge_search_steps.")
         return 1
     end
     if num_coherently_integrated_code_periods < code_periods_per_bit
-        num_coherently_integrated_code_periods % bit_edge_search_steps == 0 || throw(ArgumentError(
+        num_coherently_integrated_code_periods % bit_edge_search_steps == 0 || return ArgumentError(
             "bit_edge_search_steps=$bit_edge_search_steps must divide " *
             "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods " *
-            "when the window is shorter than a bit (code_periods_per_bit=$code_periods_per_bit)."))
+            "when the window is shorter than a bit (code_periods_per_bit=$code_periods_per_bit).")
         return 1
     end
-    num_coherently_integrated_code_periods % code_periods_per_bit == 0 || throw(ArgumentError(
+    num_coherently_integrated_code_periods % code_periods_per_bit == 0 || return ArgumentError(
         "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods must be divisible by " *
-        "code_periods_per_bit=$code_periods_per_bit (code periods per bit)."))
-    code_periods_per_bit % bit_edge_search_steps == 0 || throw(ArgumentError(
-        "bit_edge_search_steps=$bit_edge_search_steps must divide code_periods_per_bit=$code_periods_per_bit."))
+        "code_periods_per_bit=$code_periods_per_bit (code periods per bit).")
+    code_periods_per_bit % bit_edge_search_steps == 0 || return ArgumentError(
+        "bit_edge_search_steps=$bit_edge_search_steps must divide code_periods_per_bit=$code_periods_per_bit.")
     num_coherently_integrated_code_periods ÷ code_periods_per_bit
+end
+
+# The coherent-length rules of `plan_acquire`, shared with `coherent_code_periods`.
+# Returns the secondary-code length and `num_bits` (paper N_db), or an `ArgumentError`
+# naming the rule a window breaks, for the caller to throw or to skip the window.
+function _check_coherent_length(signal, prns, num_coherently_integrated_code_periods,
+                                bit_edge_search_steps, use_secondary_code,
+                                max_secondary_code_rotations)
+    num_coherently_integrated_code_periods >= 1 || return ArgumentError("num_coherently_integrated_code_periods must be >= 1")
+    bit_edge_search_steps >= 1 || return ArgumentError("bit_edge_search_steps must be >= 1, got $bit_edge_search_steps")
+    if num_coherently_integrated_code_periods == 1 && bit_edge_search_steps > 1
+        return ArgumentError("bit_edge_search_steps must be 1 when num_coherently_integrated_code_periods == 1 (sub-bit mode; no bit boundary search applies), got $bit_edge_search_steps")
+    end
+
+    # Secondary-code length per satellite (BeiDou B1I/B3I GEO satellites carry no NH20,
+    # length 1). One plan searches one set of rotations, so the PRNs must agree on it
+    # whenever the rotation search runs.
+    secondary_code_lengths = isempty(prns) ? [get_secondary_code_length(signal)] :
+                             sort!(unique(get_secondary_code_length(signal, prn) for prn in prns))
+    if use_secondary_code && num_coherently_integrated_code_periods > 1 &&
+       length(secondary_code_lengths) > 1
+        return ArgumentError(
+            "The PRNs have secondary codes of $(join(secondary_code_lengths, " and ")) chips " *
+            "(get_secondary_code_length(signal, prn); BeiDou GEO satellites carry no NH20 " *
+            "overlay), so one secondary-code rotation search cannot cover them. Plan the GEO " *
+            "PRNs separately, set num_coherently_integrated_code_periods = 1, or set " *
+            "use_secondary_code = false.")
+    end
+    # Mixed lengths only get here with the rotation search off.
+    secondary_code_length = first(secondary_code_lengths)
+
+    # Rotation search cap, checked before any heavy allocation so large-L signals
+    # (e.g. GPS L1C-P, L=1800) fail fast.
+    let L = secondary_code_length
+        if use_secondary_code && L > 1 && num_coherently_integrated_code_periods > 1 && L > max_secondary_code_rotations
+            return ArgumentError(
+                "Secondary-code rotation search size exceeds the per-plan cap for " *
+                "$(typeof(signal).name.name): " *
+                "get_secondary_code_length(signal, prn)=$L > max_secondary_code_rotations=$max_secondary_code_rotations " *
+                "at num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods. " *
+                "Remedies (in order): " *
+                "(1) reduce num_coherently_integrated_code_periods; " *
+                "(2) raise max_secondary_code_rotations to at least $L; or " *
+                "(3) set use_secondary_code = false to opt out of the rotation search.")
+        end
+        # With the rotation search active, N must be a whole multiple of L:
+        #
+        #  - N > L, non-multiple: the trailing partial period has no clean cyclic
+        #    rotation.
+        #  - Any non-multiple, notably N < L (e.g. 5 ms on GPS L5I, NH10): ±Doppler sign
+        #    ambiguity (issue #68). Over a partial period a wrong rotation fits a
+        #    frequency-mirrored carrier almost as well as the true rotation fits the
+        #    true one, so a near-equal mirror peak at -f flips the Doppler sign at
+        #    random under noise and tracking is seeded ~2|f| off. Only a full period
+        #    (N % L == 0) bounds the secondary code's periodic autocorrelation.
+        #
+        # For data signals this mostly coincides with the code_periods_per_bit check
+        # below, but also catches the sub-bit regime that check allows.
+        if use_secondary_code && L > 1 &&
+           num_coherently_integrated_code_periods > 1 &&
+           num_coherently_integrated_code_periods % L != 0
+            return ArgumentError(
+                "Secondary-code rotation search requires num_coherently_integrated_code_periods " *
+                "to be a whole multiple of the secondary-code length L=$L, got " *
+                "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods. " *
+                "A partial secondary-code period makes the rotation search produce a ±Doppler " *
+                "sign ambiguity — a near-equal mirror peak at -f whose sign flips at random under " *
+                "noise (issue #68). Remedies (in order): " *
+                "(1) set num_coherently_integrated_code_periods to a multiple of $L " *
+                "(e.g. $L for one full secondary-code period); " *
+                "(2) set num_coherently_integrated_code_periods = 1 and raise " *
+                "num_noncoherent_integrations for a robust sign at coarser Doppler resolution; or " *
+                "(3) set use_secondary_code = false to opt out of the rotation search.")
+        end
+    end
+
+    # num_bits (paper N_db), validated per satellite's bit period: BeiDou B1I/B3I GEO
+    # satellites broadcast D2 bits ten times shorter than D1, and one plan holds one
+    # num_bits, so the PRNs must agree. Agreement is checked first, so a window only
+    # some bit periods reject reports the PRN mix.
+    code_periods_per_bit_by_prn = isempty(prns) ? [get_code_periods_per_bit(signal)] :
+                                     sort!(unique(get_code_periods_per_bit(signal, prn) for prn in prns))
+    if length(code_periods_per_bit_by_prn) > 1
+        num_bits_by_period = map(code_periods_per_bit_by_prn) do code_periods_per_bit
+            num_bits = _num_bits(signal, code_periods_per_bit,
+                num_coherently_integrated_code_periods, bit_edge_search_steps)
+            num_bits isa ArgumentError ? nothing : num_bits
+        end
+        allequal(num_bits_by_period) || return ArgumentError(
+            "The PRNs span $(join(code_periods_per_bit_by_prn, " and ")) code periods per bit " *
+            "(get_code_periods_per_bit(signal, prn); BeiDou GEO satellites broadcast D2 " *
+            "bits ten times shorter than D1), so " *
+            "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods " *
+            "does not span the same whole number of bits on each. Plan the GEO PRNs separately, or set " *
+            "num_coherently_integrated_code_periods <= $(minimum(code_periods_per_bit_by_prn)).")
+    end
+    num_bits = _num_bits(signal, first(code_periods_per_bit_by_prn),
+        num_coherently_integrated_code_periods, bit_edge_search_steps)
+    num_bits isa ArgumentError && return num_bits
+    return (; secondary_code_length, num_bits)
 end
 
 """
@@ -537,73 +638,10 @@ function _plan_acquire(
     _doppler_layout = nothing,
 )
     num_noncoherent_integrations >= 1 || throw(ArgumentError("num_noncoherent_integrations must be >= 1, got $num_noncoherent_integrations"))
-    num_coherently_integrated_code_periods >= 1 || throw(ArgumentError("num_coherently_integrated_code_periods must be >= 1"))
-    bit_edge_search_steps >= 1 || throw(ArgumentError("bit_edge_search_steps must be >= 1, got $bit_edge_search_steps"))
-    if num_coherently_integrated_code_periods == 1 && bit_edge_search_steps > 1
-        throw(ArgumentError("bit_edge_search_steps must be 1 when num_coherently_integrated_code_periods == 1 (sub-bit mode; no bit boundary search applies), got $bit_edge_search_steps"))
-    end
-
-    # Secondary-code length per satellite (BeiDou B1I/B3I GEO satellites carry no NH20,
-    # length 1). One plan searches one set of rotations, so the PRNs must agree on it
-    # whenever the rotation search runs.
-    secondary_code_lengths = isempty(prns) ? [get_secondary_code_length(signal)] :
-                             sort!(unique(get_secondary_code_length(signal, prn) for prn in prns))
-    if use_secondary_code && num_coherently_integrated_code_periods > 1 &&
-       length(secondary_code_lengths) > 1
-        throw(ArgumentError(
-            "The PRNs have secondary codes of $(join(secondary_code_lengths, " and ")) chips " *
-            "(get_secondary_code_length(signal, prn); BeiDou GEO satellites carry no NH20 " *
-            "overlay), so one secondary-code rotation search cannot cover them. Plan the GEO " *
-            "PRNs separately, set num_coherently_integrated_code_periods = 1, or set " *
-            "use_secondary_code = false."))
-    end
-    # Mixed lengths only get here with the rotation search off.
-    secondary_code_length = first(secondary_code_lengths)
-
-    # Rotation search cap, checked before any heavy allocation so large-L signals
-    # (e.g. GPS L1C-P, L=1800) fail fast.
-    let L = secondary_code_length
-        if use_secondary_code && L > 1 && num_coherently_integrated_code_periods > 1 && L > max_secondary_code_rotations
-            throw(ArgumentError(
-                "Secondary-code rotation search size exceeds the per-plan cap for " *
-                "$(typeof(signal).name.name): " *
-                "get_secondary_code_length(signal, prn)=$L > max_secondary_code_rotations=$max_secondary_code_rotations " *
-                "at num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods. " *
-                "Remedies (in order): " *
-                "(1) reduce num_coherently_integrated_code_periods; " *
-                "(2) raise max_secondary_code_rotations to at least $L; or " *
-                "(3) set use_secondary_code = false to opt out of the rotation search."))
-        end
-        # With the rotation search active, N must be a whole multiple of L:
-        #
-        #  - N > L, non-multiple: the trailing partial period has no clean cyclic
-        #    rotation.
-        #  - Any non-multiple, notably N < L (e.g. 5 ms on GPS L5I, NH10): ±Doppler sign
-        #    ambiguity (issue #68). Over a partial period a wrong rotation fits a
-        #    frequency-mirrored carrier almost as well as the true rotation fits the
-        #    true one, so a near-equal mirror peak at -f flips the Doppler sign at
-        #    random under noise and tracking is seeded ~2|f| off. Only a full period
-        #    (N % L == 0) bounds the secondary code's periodic autocorrelation.
-        #
-        # For data signals this mostly coincides with the code_periods_per_bit check
-        # below, but also catches the sub-bit regime that check allows.
-        if use_secondary_code && L > 1 &&
-           num_coherently_integrated_code_periods > 1 &&
-           num_coherently_integrated_code_periods % L != 0
-            throw(ArgumentError(
-                "Secondary-code rotation search requires num_coherently_integrated_code_periods " *
-                "to be a whole multiple of the secondary-code length L=$L, got " *
-                "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods. " *
-                "A partial secondary-code period makes the rotation search produce a ±Doppler " *
-                "sign ambiguity — a near-equal mirror peak at -f whose sign flips at random under " *
-                "noise (issue #68). Remedies (in order): " *
-                "(1) set num_coherently_integrated_code_periods to a multiple of $L " *
-                "(e.g. $L for one full secondary-code period); " *
-                "(2) set num_coherently_integrated_code_periods = 1 and raise " *
-                "num_noncoherent_integrations for a robust sign at coarser Doppler resolution; or " *
-                "(3) set use_secondary_code = false to opt out of the rotation search."))
-        end
-    end
+    checked = _check_coherent_length(signal, prns, num_coherently_integrated_code_periods,
+        bit_edge_search_steps, use_secondary_code, max_secondary_code_rotations)
+    checked isa ArgumentError && throw(checked)
+    (; secondary_code_length, num_bits) = checked
 
     samples_per_code = ceil(Int, get_code_period(signal) * sampling_frequency)
 
@@ -637,33 +675,6 @@ function _plan_acquire(
     num_blocks = layout.num_blocks
     num_doppler_passes = layout.num_passes
     doppler_bins_per_pass = layout.bins_per_pass
-
-    # num_bits (paper N_db), validated per satellite's bit period: BeiDou B1I/B3I GEO
-    # satellites broadcast D2 bits ten times shorter than D1, and one plan holds one
-    # num_bits, so the PRNs must agree. Agreement is checked first, so a window only
-    # some bit periods reject reports the PRN mix.
-    code_periods_per_bit_by_prn = isempty(prns) ? [get_code_periods_per_bit(signal)] :
-                                     sort!(unique(get_code_periods_per_bit(signal, prn) for prn in prns))
-    if length(code_periods_per_bit_by_prn) > 1
-        num_bits_by_period = map(code_periods_per_bit_by_prn) do code_periods_per_bit
-            try
-                _num_bits(signal, code_periods_per_bit, num_coherently_integrated_code_periods,
-                          bit_edge_search_steps)
-            catch e
-                e isa ArgumentError || rethrow()
-                nothing
-            end
-        end
-        allequal(num_bits_by_period) || throw(ArgumentError(
-            "The PRNs span $(join(code_periods_per_bit_by_prn, " and ")) code periods per bit " *
-            "(get_code_periods_per_bit(signal, prn); BeiDou GEO satellites broadcast D2 " *
-            "bits ten times shorter than D1), so " *
-            "num_coherently_integrated_code_periods=$num_coherently_integrated_code_periods " *
-            "does not span the same whole number of bits on each. Plan the GEO PRNs separately, or set " *
-            "num_coherently_integrated_code_periods <= $(minimum(code_periods_per_bit_by_prn))."))
-    end
-    num_bits = _num_bits(signal, first(code_periods_per_bit_by_prn),
-        num_coherently_integrated_code_periods, bit_edge_search_steps)
 
     block_size = samples_per_code ÷ num_blocks
     double_block_size = 2 * block_size
