@@ -113,6 +113,18 @@ end
     @test plan_acquire(signal, sampling_frequency, [1, 6]).num_secondary_rotations == 1
 end
 
+@testset "plan_acquire plans no PRNs, a plan that searches nothing" begin
+    # A receiver asks for PRNs none of which broadcasts the signal. The sign search
+    # (rotations, bits) used to take its shared patterns from the first PRN and threw.
+    for (signal, num_coherently_integrated_code_periods) in
+            ((GPSL1CA(), 1), (GPSL1CA(), 40), (GPSL5I(), 10), (BeiDouB1I(), 20))
+        plan = plan_acquire(signal, 10.23e6Hz, Int[]; num_coherently_integrated_code_periods)
+        @test isempty(plan.prns)
+        samples = zeros(ComplexF32, num_coherently_integrated_code_periods * plan.samples_per_code)
+        @test isempty(acquire!(plan, samples, Int[]))
+    end
+end
+
 @testset "plan_acquire stores secondary-code search configuration" begin
     # L1 C/A has no secondary code (L = 1) → rotation axis is a no-op.
     plan_l1 = plan_acquire(GPSL1CA(), 2.048e6Hz, [1];
