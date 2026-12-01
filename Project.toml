@@ -18,7 +18,7 @@ Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 [compat]
 Aqua = "0.8"
 CPUSummary = "0.2, 0.3"
-FFTL = "0.1"
+FFTL = "0.1, 0.3"
 GNSSSignals = "5"
 LinearAlgebra = "1"
 PrecompileTools = "1.2"
