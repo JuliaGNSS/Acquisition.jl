@@ -1,5 +1,13 @@
 # Changelog
 
+# [4.1.0](https://github.com/JuliaGNSS/Acquisition.jl/compare/v4.0.1...v4.1.0) (2026-12-07)
+
+
+### Features
+
+* choose the coherent window from a Doppler bin spacing ([a11d928](https://github.com/JuliaGNSS/Acquisition.jl/commit/a11d928312c22d60467010359817efdd1bc3d8ed))
+* report the samples a plan's search reads ([4255e7a](https://github.com/JuliaGNSS/Acquisition.jl/commit/4255e7a34ab9d8240c78afd564c47f98ea14bfd6))
+
 ## [4.0.1](https://github.com/JuliaGNSS/Acquisition.jl/compare/v4.0.0...v4.0.1) (2026-12-07)
 
 
