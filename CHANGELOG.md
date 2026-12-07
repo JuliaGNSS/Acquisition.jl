@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.0.1](https://github.com/JuliaGNSS/Acquisition.jl/compare/v4.0.0...v4.0.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* plan an empty PRN list on the sign-search path ([ec1c969](https://github.com/JuliaGNSS/Acquisition.jl/commit/ec1c9693cb3ac7ded16b81cd354322103050f1ee))
+
 # [4.0.0](https://github.com/JuliaGNSS/Acquisition.jl/compare/v3.1.0...v4.0.0) (2026-11-29)
 
 
