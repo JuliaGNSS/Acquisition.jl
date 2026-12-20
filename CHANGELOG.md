@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.1.1](https://github.com/JuliaGNSS/Acquisition.jl/compare/v4.1.0...v4.1.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* align secondary-code signs to the exact code-period row ([f7c8518](https://github.com/JuliaGNSS/Acquisition.jl/commit/f7c85185ea2a2ae3f6cd11ab78eb43ee843c0e0b))
+
 # [4.1.0](https://github.com/JuliaGNSS/Acquisition.jl/compare/v4.0.1...v4.1.0) (2026-12-07)
 
 
