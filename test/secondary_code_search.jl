@@ -342,13 +342,10 @@ end
         #
         # The wrap sample for column `c` is exactly the FM-DBZP delay,
         #     W(c) = _fmdbzp_column_to_tau(c-1, num_blocks, block_size),
-        # so `_sign_search_step_with_rotations!` now picks a per-column row
-        # shift `s(c) = round(W(c) / block_size) mod num_blocks` that snaps the
-        # sub-block partition to the nearest NH10 chip boundary. Residual
-        # misalignment is at most half a block_size (≈ `1/(2*num_blocks)` of a
-        # primary-code period) regardless of code phase — at L5I/12 MHz that's
-        # 400 samples → 0.4 dB residual loss vs. ideal (vs. 6.5 dB before).
-        # Cost is four integer ops per column iteration of the kernel.
+        # and every row correlates with one whole code block, so
+        # `_sign_search_step_with_rotations!` picks the exact per-column row
+        # shift `s(c) = fld(W(c), block_size) mod num_blocks`: each row gets the
+        # NH10 chip of the code period it lies in, at every code phase.
         #
         # The Doppler axis stays correct because the shift is uniform across
         # the column's sub-blocks: it adds an overall phase factor
@@ -383,6 +380,32 @@ end
         @test is_detected(result)
         @test result.code_phase ≈ true_cp atol = 1.0
         @test abs(result.carrier_doppler / 1Hz - ustrip(Hz, true_doppler)) < ustrip(Hz, step(plan.doppler_bins))
+    end
+
+    @testset "L5I rotation search — two blocks per code period, cp=$cp, dop=$dop" for
+            cp in (100.0, 1234.5, 3000.0, 5000.0, 6000.0, 9000.0), dop in (-700.0, 300.0)
+        # Regression: the row shift used to be `round(W(c) / block_size)`, one row
+        # late for half the columns of every tile. With two blocks per code period
+        # that negates half of each NH10 transition, and the matching sign pattern
+        # sits half the Doppler span (1 kHz) away: GPS L5I at 79.5 MHz with 250 Hz
+        # bins (2 blocks, 9 passes) reported Doppler 0.5–1.5 kHz off while the code
+        # phase was right. cp = 100, 1234.5 and 6000 chips fell on the late half.
+        signal = GPSL5I()
+        sampling_frequency = 12e6Hz
+        prn = 1
+        (; samples) = generate_test_signal(signal, prn;
+            num_samples = 11 * 12000, carrier_doppler = dop * Hz, code_phase = cp,
+            sampling_frequency, intermediate_frequency = 0.0Hz, cn0 = 45, seed = 7)
+        plan = plan_acquire(signal, sampling_frequency, [prn];
+            min_doppler_coverage = 800Hz, num_coherently_integrated_code_periods = 10)
+        @test plan.num_blocks == 2
+        @test plan.num_secondary_rotations > 1
+
+        result = acquire!(plan, samples, prn; intermediate_frequency = 0.0Hz)
+
+        @test is_detected(result)
+        @test abs(result.code_phase - cp) < 1.0
+        @test result.carrier_doppler == dop * Hz
     end
 
     @testset "L5I rotation search — matches LongL5I (full 10 ms FFT) on off-grid Doppler" begin

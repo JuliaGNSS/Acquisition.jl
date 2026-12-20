@@ -55,7 +55,7 @@ function _hypothesis_signs(patterns::Matrix{Float32}, layout::SignSearchLayout, 
 end
 
 # A few evenly spaced column offsets for the null model. The kernel's `off`
-# (`_tile_row_offsets`) takes every value in `0:num_blocks-1` equally often and moves
+# (`_tile_row_offset`) takes every value in `0:num_blocks-1` equally often and moves
 # the partial segments, changing the hypotheses' correlation slightly (thresholds
 # within ~1%).
 _null_model_offsets(num_blocks::Int; max_offsets::Int = 4) =

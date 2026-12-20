@@ -558,7 +558,7 @@ end
     for t_scratch in simple_plan.thread_scratch
         @test size(t_scratch.modulated_tile) == (0, 0)
         @test size(t_scratch.hypothesis_power) == (0, 0)
-        @test size(t_scratch.row_signs) == (0, 0)
+        @test isempty(t_scratch.row_signs)
         @test isempty(t_scratch.segment_tiles)
     end
 

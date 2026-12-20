@@ -52,8 +52,8 @@ struct AcquisitionScratch{P2,P3,P4}
     # Only when a rotation has several hypotheses; else `modulated_tile` is reduced
     # directly.
     hypothesis_power::Matrix{Float32}
-    # Per-row hypothesis signs for the tile's two code-phase ranges, (pass_fft_bins, 2).
-    row_signs::Matrix{Float32}
+    # Per-row hypothesis signs of a tile, length pass_fft_bins.
+    row_signs::Vector{Float32}
     # One Doppler-transformed tile per bit segment, (block_size, pass_fft_bins) each,
     # for alignments combined by Gray code (`_direct_hypotheses`), else empty; and the
     # running segment signs of that enumeration.
@@ -932,8 +932,7 @@ function _plan_acquire(
             zeros(Float32, sequential_prn_mode ? pass_fft_bins : 0),
             zeros(ComplexF32, modulated_tile_size),
             zeros(Float32, hypothesis_power_size),
-            zeros(Float32, sign_search_path_active ? pass_fft_bins : 0,
-                sign_search_path_active ? 2 : 0),
+            zeros(Float32, sign_search_path_active ? pass_fft_bins : 0),
             [zeros(ComplexF32, block_size, pass_fft_bins) for _ in 1:num_segment_tiles],
             ones(Float32, num_segment_tiles),
             zeros(Float32, col_sums_len),
