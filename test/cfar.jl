@@ -166,7 +166,7 @@ end
         @test plan.sign_search_null.num_hypotheses == K
     end
     # The null model averages the column offsets the kernel's partial segments
-    # move with (`_tile_row_offsets` takes every value in 0:num_blocks-1).
+    # move with (`_tile_row_offset` takes every value in 0:num_blocks-1).
     @test Acquisition._null_model_offsets(16) == [0, 4, 8, 12]
     @test Acquisition._null_model_offsets(3) == [0, 1, 2]
     @test Acquisition._null_model_offsets(1) == [0]

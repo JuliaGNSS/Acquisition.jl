@@ -929,20 +929,22 @@ end
     @test peak_power(search) >= peak_power(plain) * (1 - 1e-6)
 end
 
-@testset "Rotation tile offsets equal the per-column block alignment" begin
-    # `_tile_row_offsets` replaces the per-column row-offset snap of
-    # `_rotation_column!` with two contiguous code-phase ranges per tile.
-    for (num_blocks, block_size) in ((10, 1024), (10, 1023), (25, 160), (7, 1))
-        half_block = block_size >> 1
+@testset "Rotation tile offset is the code-period boundary row of every column" begin
+    # Row m of tile `col_block_idx` correlates with code block
+    # `(m + col_block_idx) mod num_blocks` (`_build_coherent_tile_t!`) at every
+    # code phase of the tile, so a code period starts on the rows where that
+    # block is 0. The same row shift as `_rotation_column!` for every column.
+    for (num_blocks, block_size) in ((1, 5), (2, 6), (3, 4), (10, 7))
         for col_block_idx in 0:num_blocks-1
-            off_lo, off_hi, split = Acquisition._tile_row_offsets(
-                col_block_idx, num_blocks, block_size)
+            off = Acquisition._tile_row_offset(col_block_idx, num_blocks)
+            for m in 0:3*num_blocks-1
+                @test (mod(m + col_block_idx, num_blocks) == 0) ==
+                      (mod(m - off, num_blocks) == 0)
+            end
             for local_col in 1:block_size
                 pc = col_block_idx * block_size + local_col - 1
-                wrap_sample = ((num_blocks - div(pc, block_size)) % num_blocks) * block_size +
-                              (pc % block_size)
-                expected = div(wrap_sample + half_block, block_size) % num_blocks
-                @test expected == (local_col <= split ? off_lo : off_hi)
+                wrap_sample = Acquisition._fmdbzp_column_to_tau(pc, num_blocks, block_size)
+                @test fld(wrap_sample, block_size) % num_blocks == off
             end
         end
     end

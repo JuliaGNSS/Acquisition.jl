@@ -73,13 +73,11 @@ function _rotation_column!(
     use_max::Bool,
 )
     num_sign_patterns = size(tiled_phase_patterns_re, 3)
-    half_block = block_size >> 1
 
-    # Per-column block alignment (see `_sign_search_step_with_rotations!`): four
-    # integer ops that recover ~6 dB at the worst code phase.
+    # Per-column block alignment (see `_sign_search_step_with_rotations!`).
     pc = cp_col - 1
     wrap_sample = ((num_blocks - div(pc, block_size)) % num_blocks) * block_size + (pc % block_size)
-    col_row_offset = div(wrap_sample + half_block, block_size) % num_blocks
+    col_row_offset = div(wrap_sample, block_size) % num_blocks
     eff_row_offset = (row_offset + col_row_offset) % num_doppler_bins
 
     for k in 0:num_coh_periods-1
@@ -184,14 +182,16 @@ holding the split per-ω accumulator.
 ## Per-column block alignment
 
 A fixed sub-block partition maps one NH10 chip to one sub-block only at
-`code_phase == 0`. Elsewhere the primary-code wrap falls inside a sub-block, which then
-mixes two NH10 chips that no ±1 hypothesis matches — up to ~6.5 dB lost at a wrap
-mid-block. The wrap sample of column `c` is
-`W(c) = _fmdbzp_column_to_tau(c-1, num_blocks, block_size)`, so the row shift
-`s(c) = round(W(c)/block_size) mod num_blocks` snaps the sub-blocks to the nearest NH10
-chip boundary, leaving at most half a block (≈ `1/(2*num_blocks)` code period) of
-misalignment. The shift is the same for every sub-block of the column, so its phase
-factor drops out of `|·|²`.
+`code_phase == 0`; elsewhere it pairs rows with the wrong NH10 chips. Row `m` of column
+`c` correlates signal samples `m·block_size + (c-1) mod block_size .+ (0:block_size-1)`
+with one whole code block, so it never straddles a primary-code wrap: with the wrap
+sample `W(c) = _fmdbzp_column_to_tau(c-1, num_blocks, block_size)`, row `m` lies in
+code period `fld(m - s(c), num_blocks)` for the exact row shift
+`s(c) = fld(W(c), block_size) mod num_blocks`. It depends only on the column's tile.
+Rounding `W(c)/block_size` instead misassigns every row at a chip boundary for half the
+columns: a small loss at many blocks, but at 2 blocks per code period a sign pattern
+offset by one row moves the peak by half the pass's Doppler span. The shift is the
+same for every sub-block of the column, so its phase factor drops out of `|·|²`.
 
 `sub_block_ffts` must have at least `num_coh_periods` columns. Delegates to
 [`_rotation_column!`](@ref) column by column.
@@ -470,9 +470,9 @@ with `nb = num_blocks` and `sign_q[k]` the pattern's sign in coherent period
     |combine_q[ω]|² = |FFT_N(x ⊙ ŝ_q)[ω]|²,   ŝ_q[m] = sign_q[((m - off) mod N) ÷ nb]
 
 `off` is the per-column block alignment of [`_sign_search_step_with_rotations!`](@ref),
-which takes two values on two contiguous code-phase ranges of a tile
-(`_tile_row_offsets`). So each hypothesis is one sign-modulated copy of the tile and one
-dim-2 Doppler FFT across code phases, the same transform as the simple path.
+which is the same for every column of a tile (`_tile_row_offset`). So each hypothesis is
+one sign-modulated copy of the tile and one dim-2 Doppler FFT across code phases, the
+same transform as the simple path.
 
 ## Bits
 
@@ -493,10 +493,8 @@ function _sign_search_tile_power!(
     layout = _sign_search_layout(plan)
     modulated_tile = scratch.modulated_tile
     power = scratch.hypothesis_power
-    sign_lo = view(scratch.row_signs, :, 1)
-    sign_hi = view(scratch.row_signs, :, 2)
-    off_lo, off_hi, split_col =
-        _tile_row_offsets(col_block_idx, layout.num_blocks, block_size)
+    signs = scratch.row_signs
+    off = _tile_row_offset(col_block_idx, layout.num_blocks)
     pattern_idx = rotation_idx + 1
     single_pattern = _num_sign_hypotheses(layout) == 1
     first_pattern = true
@@ -505,11 +503,9 @@ function _sign_search_tile_power!(
         if _direct_hypotheses(alignment)
             # One FFT per hypothesis.
             for combo in alignment.combos
-                _fill_hypothesis_signs!(sign_lo, patterns, pattern_idx, layout, alignment,
-                    combo, off_lo)
-                _fill_hypothesis_signs!(sign_hi, patterns, pattern_idx, layout, alignment,
-                    combo, off_hi)
-                _modulate_tile!(modulated_tile, tile_t, sign_lo, sign_hi, split_col)
+                _fill_hypothesis_signs!(signs, patterns, pattern_idx, layout, alignment,
+                    combo, off)
+                _modulate_tile!(modulated_tile, tile_t, signs)
                 mul!(modulated_tile, scratch.doppler_fft_plan, modulated_tile)
                 single_pattern && return modulated_tile
                 _max_power!(power, modulated_tile, first_pattern)
@@ -520,12 +516,10 @@ function _sign_search_tile_power!(
             num_segments = alignment.num_segments
             segments = scratch.segment_tiles
             for seg in 0:num_segments-1
-                _fill_segment_signs!(sign_lo, patterns, pattern_idx, layout, alignment,
-                    seg, off_lo)
-                _fill_segment_signs!(sign_hi, patterns, pattern_idx, layout, alignment,
-                    seg, off_hi)
+                _fill_segment_signs!(signs, patterns, pattern_idx, layout, alignment,
+                    seg, off)
                 zs = segments[seg + 1]
-                _modulate_tile!(zs, tile_t, sign_lo, sign_hi, split_col)
+                _modulate_tile!(zs, tile_t, signs)
                 mul!(zs, scratch.doppler_fft_plan, zs)
             end
             # Combination 0: every segment +1.
@@ -549,19 +543,14 @@ function _sign_search_tile_power!(
     return power
 end
 
-# z[c, m] = tile_t[c, m] · sign[m], with `sign_lo` for the code-phase columns
-# `1:split` and `sign_hi` for the rest (see `_tile_row_offsets`).
+# z[c, m] = tile_t[c, m] · sign[m].
 @inline function _modulate_tile!(z::Matrix{ComplexF32}, tile_t::Matrix{ComplexF32},
-        sign_lo::AbstractVector{Float32}, sign_hi::AbstractVector{Float32}, split::Int)
+        signs::AbstractVector{Float32})
     block_size, num_doppler_bins = size(tile_t)
     @inbounds for m in 1:num_doppler_bins
-        s_lo = sign_lo[m]
-        s_hi = sign_hi[m]
-        @simd for c in 1:split
-            z[c, m] = tile_t[c, m] * s_lo
-        end
-        @simd for c in split+1:block_size
-            z[c, m] = tile_t[c, m] * s_hi
+        s = signs[m]
+        @simd for c in 1:block_size
+            z[c, m] = tile_t[c, m] * s
         end
     end
     return z
@@ -600,16 +589,10 @@ end
     return power
 end
 
-# Per-column block alignment (see `_sign_search_step_with_rotations!`) of tile
-# `col_block_idx`: `off_lo` for local columns `1:split`, `off_hi` after. Within a tile
-# `W(c)` grows by one per column from a multiple of `block_size`, so the rounded
-# shift steps up exactly once.
-@inline function _tile_row_offsets(col_block_idx::Int, num_blocks::Int, block_size::Int)
-    off_lo = (num_blocks - col_block_idx) % num_blocks
-    off_hi = (off_lo + 1) % num_blocks
-    split = block_size - (block_size >> 1)
-    return off_lo, off_hi, split
-end
+# Code-period boundary row of every column of tile `col_block_idx` (see
+# `_sign_search_step_with_rotations!`).
+@inline _tile_row_offset(col_block_idx::Int, num_blocks::Int) =
+    (num_blocks - col_block_idx) % num_blocks
 
 # Sign of pattern `q` at coherent-integration row `m` for a column whose
 # sub-block partition starts at row `row_offset` (0-based): the row falls into
@@ -639,7 +622,7 @@ rotation `r`, bit-edge alignment `e` and bit sign combination, it FFTs the colum
 
     s[m] = patterns[mod(k(m), N_coh) + 1, r + 1] · d(k(m)),   k(m) = fld(m - off, num_blocks)
 
-where `off` is the column's code-period boundary row (the per-column snap of
+where `off` is the column's code-period boundary row (the per-column alignment of
 [`_sign_search_step_with_rotations!`](@ref)), so `k(m)` is row `m`'s code
 period (`-1` for the leading rows), and `d(k)` is the sign of the bit code
 period `k` falls in: bit edges at `first + j·bit_period`, `first = e ·
@@ -666,7 +649,7 @@ function _sign_search_reference_step!(
     for c in 1:samples_per_code
         pc = c - 1
         wrap_sample = ((num_blocks - div(pc, block_size)) % num_blocks) * block_size + (pc % block_size)
-        off = div(wrap_sample + (block_size >> 1), block_size) % num_blocks
+        off = div(wrap_sample, block_size) % num_blocks
         for r in 0:plan.num_secondary_rotations-1
             dst = view(buf, :, r * samples_per_code + c)
             fill!(dst, 0f0)
